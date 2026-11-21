@@ -38,26 +38,45 @@ async function youtubeError(response: Response) {
   if (response.status === 403) return new Error("YouTube 權限不足，請確認 API 已啟用且已允許上傳與讀取頻道");
   return new Error(`YouTube 暫時無法處理（${response.status}），請稍後重試`);
 }
-export function connectYoutube(clientId: string): Promise<YoutubeConnection> {
+export function connectYoutube(clientId: string, signal?: AbortSignal): Promise<YoutubeConnection> {
   return new Promise((resolve, reject) => {
     if (!window.google?.accounts.oauth2) { reject(new Error("Google 連線尚未就緒，請稍後再試")); return; }
-    const client = window.google.accounts.oauth2.initTokenClient({
-      client_id: clientId, scope: SCOPES,
-      error_callback: () => reject(new Error("Google 授權視窗已關閉或被封鎖")),
-      callback: (response) => {
-        const token = response.access_token;
-        if (response.error || !token || !SCOPES.split(" ").every((scope) => response.scope?.split(" ").includes(scope))) {
-          reject(new Error("尚未完成 YouTube 上傳與讀取頻道授權")); return;
-        }
-        void youtubeJson("channels?part=snippet&mine=true", token).then((data) => {
-          const channel = data.items?.[0];
-          if (!channel?.id) throw new Error("這個 Google 帳號沒有可使用的 YouTube 頻道");
-          resolve({ accessToken: token, expiresAt: Date.now() + Number(response.expires_in || 3600) * 1000,
-            channelId: channel.id, channelTitle: channel.snippet?.title || "YouTube" });
-        }).catch(reject);
-      },
-    });
-    client.requestAccessToken({ prompt: "select_account" });
+    let settled = false;
+    let checkingChannel = false;
+    const request = new AbortController();
+    const cleanup = () => { clearTimeout(timer); signal?.removeEventListener("abort", cancel); };
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true; cleanup(); request.abort(); reject(error);
+    };
+    const cancel = () => fail(new Error("已取消連線，請關閉原授權視窗後重新選擇帳號"));
+    const timer = setTimeout(() => fail(new Error("Google 授權等待逾時，請關閉原授權視窗後重新連線")), 5 * 60 * 1000);
+    signal?.addEventListener("abort", cancel, { once: true });
+    if (signal?.aborted) { cancel(); return; }
+    try {
+      const client = window.google.accounts.oauth2.initTokenClient({
+        client_id: clientId, scope: SCOPES,
+        error_callback: () => fail(new Error("Google 授權視窗已關閉或被封鎖，請重新連線")),
+        callback: (response) => {
+          // A cancelled or expired popup must not reconnect an old account later.
+          if (settled || checkingChannel) return;
+          const token = response.access_token;
+          if (response.error || !token || !SCOPES.split(" ").every((scope) => response.scope?.split(" ").includes(scope))) {
+            fail(new Error("尚未完成 YouTube 上傳與讀取頻道授權")); return;
+          }
+          checkingChannel = true;
+          void youtubeJson("channels?part=snippet&mine=true", token, AbortSignal.any([request.signal, AbortSignal.timeout(30000)])).then((data) => {
+            if (settled) return;
+            const channel = data.items?.[0];
+            if (!channel?.id) throw new Error("這個 Google 帳號沒有可使用的 YouTube 頻道");
+            settled = true; cleanup();
+            resolve({ accessToken: token, expiresAt: Date.now() + Number(response.expires_in || 3600) * 1000,
+              channelId: channel.id, channelTitle: channel.snippet?.title || "YouTube" });
+          }).catch((error) => fail(error?.name === "TimeoutError" ? new Error("讀取 YouTube 頻道逾時，請重新連線") : error));
+        },
+      });
+      client.requestAccessToken({ prompt: "select_account" });
+    } catch (error) { fail(error); }
   });
 }
 export function activeYoutubeToken(connection: YoutubeConnection | null) {

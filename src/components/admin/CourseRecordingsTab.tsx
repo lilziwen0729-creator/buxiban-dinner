@@ -37,10 +37,12 @@ export default function CourseRecordingsTab() {
   const [clientDraft, setClientDraft] = useState("");
   const [identityReady, setIdentityReady] = useState(false);
   const [connection, setConnection] = useState<YoutubeConnection | null>(null);
+  const [connecting, setConnecting] = useState(false);
   const [preview, setPreview] = useState<{ url: string; name: string } | null>(null);
   const [recover, setRecover] = useState<{ part: RecordingPart; url: string } | null>(null);
   const [shareDraft, setShareDraft] = useState<string | null>(null);
   const controller = useRef<AbortController | null>(null);
+  const authController = useRef<AbortController | null>(null);
   const lock = useRef(false);
   const draftId = useRef("");
   const editorRef = useRef<HTMLElement>(null);
@@ -91,7 +93,7 @@ export default function CourseRecordingsTab() {
       setClientDraft(config.data?.google_client_id || "");
     })();
     void loadYoutubeIdentity().then(() => { if (!ignore) setIdentityReady(true); }).catch((error) => { if (!ignore) setError(message(error)); });
-    return () => { ignore = true; controller.current?.abort(); };
+    return () => { ignore = true; controller.current?.abort(); authController.current?.abort(); };
   }, []);
   useEffect(() => {
     if (!preview) return;
@@ -221,7 +223,11 @@ export default function CourseRecordingsTab() {
     setNotice(archived ? "課程已封存，補課連結已停用" : share ? "補課連結已啟用" : "已更新課程設定");
   });
   const copy = (text: string) => run(async () => { await navigator.clipboard.writeText(text); setNotice("已複製"); });
-  const connect = () => run(async () => { setConnection(await connectYoutube(clientId)); setNotice("YouTube 頻道已連線"); });
+  const connect = () => run(async () => {
+    const abort = new AbortController(); authController.current = abort; setConnecting(true);
+    try { setConnection(await connectYoutube(clientId, abort.signal)); setNotice("YouTube 頻道已連線"); }
+    finally { authController.current = null; setConnecting(false); }
+  });
 
   return <section className="min-w-0 rounded-lg border border-slate-200 bg-white text-slate-800">
     <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-5 sm:px-6">
@@ -229,7 +235,8 @@ export default function CourseRecordingsTab() {
         <p className="mt-1 text-sm text-slate-500">{connection ? `YouTube · ${connection.channelTitle}` : clientId ? "YouTube 尚未連線" : "YouTube 尚未設定"}</p></div>
       <div className="flex flex-wrap gap-2">
         <button type="button" className={button} title="YouTube 連線設定" aria-label="YouTube 連線設定" disabled={busy} onClick={() => setSettingsOpen(true)}><Settings size={18} /></button>
-        <button type="button" className={button} disabled={busy || !clientId || !identityReady} onClick={connect}><Link2 size={16} />{connection ? "重新連線" : "連線 YouTube"}</button>
+        <button type="button" className={button} disabled={busy || !clientId || !identityReady} onClick={connect}><Link2 size={16} />{connecting ? "等待 Google 授權..." : connection ? "重新連線" : "連線 YouTube"}</button>
+        {connecting && <button type="button" className={button} onClick={() => authController.current?.abort()}><X size={16} />取消連線</button>}
         <button type="button" className={primary} disabled={busy || draftOpen} onClick={openDraft}><Plus size={17} />匯入課程影片</button>
       </div>
     </header>

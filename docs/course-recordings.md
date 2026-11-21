@@ -19,6 +19,7 @@ Google terms, MFA and consent must be completed by the account owner. No billing
 - The exact title is `2026-11-21 國二數學 P1`, then P2, P3, etc. Original local files are not renamed, modified or deleted.
 - Files are sent directly from the browser to Google in 8 MiB chunks, not through Next.js/Vercel or Supabase Storage.
 - The Google access token lives only in browser memory. It expires; reconnect when prompted. Keep the page open and prevent the computer from sleeping while uploading. Switching admin tabs pauses the current transfer.
+- Google authorization can be cancelled from the admin page and times out after five minutes. Late callbacks from cancelled or expired attempts are ignored; close the old Google window before reconnecting. Reading the channel also has a 30-second timeout.
 - Job metadata, sampled file fingerprints and resumable URLs are private to authenticated administrators. A job lease prevents overlapping uploads. Save the resumable URL before sending any video bytes; retry probes the server to recover lost completion responses.
 - Re-select original files after reopening. Matching uses size plus SHA-256 of samples at the beginning, middle and end, not the copied file timestamp. This is a practical matching fingerprint, not a complete-file integrity checksum.
 - Completed parts are never automatically uploaded again. Expired sessions require an explicit reset after checking YouTube, or supplementing the already-uploaded YouTube URL. This is deliberate to avoid duplicate videos.

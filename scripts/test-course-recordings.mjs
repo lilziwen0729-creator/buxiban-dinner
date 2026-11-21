@@ -171,3 +171,68 @@ test('only processed unlisted videos in the connected channel can be shared', as
   assert.equal((await upload.inspectYoutubeVideo('test', 'abcdefghijk', 'channel-test')).status, 'failed');
   await assert.rejects(upload.inspectYoutubeVideo('test', 'abcdefghijk', 'other'), /頻道/);
 });
+
+function mockIdentity(t) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const state = { options: null, prompts: [] };
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+    google: { accounts: { oauth2: { initTokenClient(options) {
+      state.options = options;
+      return { requestAccessToken: (prompt) => state.prompts.push(prompt) };
+    } } } },
+  } });
+  t.after(() => { if (original) Object.defineProperty(globalThis, 'window', original); else delete globalThis.window; });
+  return state;
+}
+const authorizedToken = { access_token: 'test-token', expires_in: 3600,
+  scope: 'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly' };
+
+test('cancelled OAuth ignores late authorization and allows a fresh account connection', async (t) => {
+  const identity = mockIdentity(t);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [{ id: 'new-channel', snippet: { title: 'New channel' } }] }));
+  const abort = new AbortController();
+  const first = upload.connectYoutube('client', abort.signal);
+  const oldCallback = identity.options.callback;
+  abort.abort();
+  await assert.rejects(first, /已取消連線/);
+  oldCallback(authorizedToken);
+  assert.equal(fetch.mock.callCount(), 0);
+  const second = upload.connectYoutube('client');
+  identity.options.callback(authorizedToken);
+  assert.equal((await second).channelId, 'new-channel');
+  assert.deepEqual(identity.prompts, [{ prompt: 'select_account' }, { prompt: 'select_account' }]);
+});
+test('OAuth waiting times out and ignores a stale popup callback', async (t) => {
+  const identity = mockIdentity(t);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => assert.fail('stale callback must not query the channel'));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = upload.connectYoutube('client');
+  const rejected = assert.rejects(pending, /等待逾時/);
+  t.mock.timers.tick(300000);
+  await rejected;
+  identity.options.callback(authorizedToken);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+test('closed or denied Google consent rejects without leaving a pending connection', async (t) => {
+  const identity = mockIdentity(t);
+  const closed = upload.connectYoutube('client');
+  identity.options.error_callback();
+  await assert.rejects(closed, /視窗已關閉或被封鎖/);
+  const denied = upload.connectYoutube('client');
+  identity.options.callback({ error: 'access_denied' });
+  await assert.rejects(denied, /尚未完成/);
+});
+test('cancelling during the channel request aborts that request', async (t) => {
+  const identity = mockIdentity(t);
+  let requestSignal;
+  t.mock.method(globalThis, 'fetch', (_url, options) => new Promise((_resolve, reject) => {
+    requestSignal = options.signal;
+    requestSignal.addEventListener('abort', () => reject(requestSignal.reason), { once: true });
+  }));
+  const abort = new AbortController();
+  const pending = upload.connectYoutube('client', abort.signal);
+  identity.options.callback(authorizedToken);
+  abort.abort();
+  await assert.rejects(pending, /已取消連線/);
+  assert.equal(requestSignal.aborted, true);
+});
