@@ -13,6 +13,12 @@ Admin navigation: `admin?tab=courseRecordings` under 教務成績.
 
 Google terms, MFA and consent must be completed by the account owner. No billing account, paid trial or service-account key is required by this implementation. Google may require application verification depending on the chosen audience and account policies.
 
+## Remember this computer
+
+Optional: add `https://buxiban-dinner-6y9x.vercel.app/api/recording-youtube/callback` to the OAuth client's authorized redirect URIs. Set `RECORDING_YOUTUBE_CLIENT_ID`, `RECORDING_YOUTUBE_CLIENT_SECRET`, and `RECORDING_YOUTUBE_COOKIE_KEY` (32 random bytes as base64url) as server-only production environment variables and redeploy. The canonical origin is configurable for local verification only when its callback is explicitly authorized. Do not expose private credentials to preview deployments or add a `NEXT_PUBLIC_` prefix. There is no database migration for this feature.
+
+The administrator selects 記住 YouTube 連線, picks the actual upload channel, and reviews Google's authorization once. This browser stores an encrypted, HttpOnly cookie tied to the same management account. Videos still upload directly to YouTube; the server exchanges and renews Google tokens, and no refresh token is returned to JavaScript. The short-lived access token is used only for direct YouTube API calls. The settings dialog can forget the connection on the current browser. Google can revoke the grant. External OAuth projects in Testing have a seven-day refresh-token limit for YouTube scopes. For one uploader, a separate Personal-mode project created by the actual channel owner can avoid that testing limit without publishing the app to other Google users. Uploading local MP4s still requires keeping the page open until the transfer is finished.
+
 ## Behavior
 
 - Select one or more MP4 files, one lesson date and one course. Check the filename-based order; arrow controls and local video preview allow correction. One click on 上傳 creates the tracking record and starts the transfer after YouTube authorization, if needed.

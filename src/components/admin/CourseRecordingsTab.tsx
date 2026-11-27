@@ -7,6 +7,7 @@ import { getToday } from "@/lib/date";
 import { availableContactCourses, pickContactCourse, type ContactBookCourse } from "@/lib/contactBook";
 import { formatRecordingSize, moveRecordingPart, parseYoutubeRecordingLinks, recordingFingerprint, recordingShareMessage, recordingStatus, recordingTitle, sortRecordingFiles, validateRecordingFile, type CourseRecording, type RecordingPart } from "@/lib/courseRecordings";
 import { activeYoutubeToken, connectYoutube, inspectYoutubeVideo, inspectYoutubeVideos, loadYoutubeIdentity, startYoutubeUpload, uploadYoutubeFile, type YoutubeConnection } from "@/lib/youtubeRecordingUpload";
+import { forgetRememberedYoutube, readRememberedYoutube, rememberYoutube } from "@/lib/rememberedYoutube";
 
 const field = "min-w-0 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-base text-slate-900 outline-none focus:border-blue-500 disabled:bg-slate-100";
 const button = "inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed";
@@ -14,6 +15,14 @@ const primary = "inline-flex items-center justify-center gap-2 rounded-lg bg-blu
 const message = (error: unknown) => error && typeof error === "object" && "message" in error ? String(error.message) : "連線失敗，請稍後再試";
 const courseName = (course?: ContactBookCourse) => (course?.name || "").replace(/\s*[（(](週|星期)[一二三四五六日天][)）]\s*$/, "").trim();
 const videoUrl = (id: string) => `https://www.youtube.com/watch?v=${id}`;
+const rememberErrors: Record<string, string> = {
+  cancelled: "已取消授權，原有連線不受影響",
+  no_refresh: "Google 沒有提供續期授權，可重新授權或先用單次連線",
+  scopes: "請在 Google 授權時確認允許讀取頻道及上傳影片",
+  channel: "選到的 Google 帳號沒有可使用的 YouTube 頻道",
+  revoked: "Google 授權已失效，請重新授權",
+  unavailable: "暫時無法記住 YouTube 連線，請稍後再試",
+};
 type DraftFile = { key: string; file: File; fingerprint: string };
 
 export default function CourseRecordingsTab() {
@@ -39,6 +48,8 @@ export default function CourseRecordingsTab() {
   const [clientDraft, setClientDraft] = useState("");
   const [identityReady, setIdentityReady] = useState(false);
   const [connection, setConnection] = useState<YoutubeConnection | null>(null);
+  const [rememberConfigured, setRememberConfigured] = useState(false);
+  const [restoringConnection, setRestoringConnection] = useState(true);
   const [connecting, setConnecting] = useState(false);
   const [preview, setPreview] = useState<{ url: string; name: string } | null>(null);
   const [recover, setRecover] = useState<{ part: RecordingPart; url: string } | null>(null);
@@ -94,6 +105,25 @@ export default function CourseRecordingsTab() {
       setClientDraft(config.data?.google_client_id || "");
     })();
     void loadYoutubeIdentity().then(() => { if (!ignore) setIdentityReady(true); }).catch((error) => { if (!ignore) setError(message(error)); });
+    const returnUrl = new URL(window.location.href);
+    const outcome = returnUrl.searchParams.get("youtube");
+    void readRememberedYoutube().then((saved) => {
+      if (ignore) return;
+      setRememberConfigured(saved.configured);
+      if (saved.connection) setConnection(saved.connection);
+      if (outcome === "saved" && saved.connection) setNotice("已記住此頻道，下次開啟會自動連線");
+      else if (outcome === "saved") setError("無法恢復剛才的 YouTube 授權，請確認仍使用同一個管理員帳號");
+      else if (outcome && rememberErrors[outcome]) setError(rememberErrors[outcome]);
+      else if (saved.expired) setError("Google 的續期授權已失效，請再按一次「記住 YouTube 連線」");
+    }).catch((error) => { if (!ignore) setError(message(error)); }).finally(() => {
+      if (ignore) return;
+      setRestoringConnection(false);
+      const currentUrl = new URL(window.location.href);
+      if (outcome && outcome === currentUrl.searchParams.get("youtube")) {
+        currentUrl.searchParams.delete("youtube");
+        window.history.replaceState(window.history.state, "", currentUrl);
+      }
+    });
     return () => { ignore = true; controller.current?.abort(); authController.current?.abort(); };
   }, []);
   useEffect(() => {
@@ -169,6 +199,11 @@ export default function CourseRecordingsTab() {
     if (unfinished.some((part) => !files[part.id] || files[part.id].size !== part.file_size)) throw new Error("請重新選取缺少的原始影片");
     const abort = new AbortController(); controller.current = abort; setUploading(true);
     const finished: { id: string; youtube_id: string; channel_id: string }[] = [];
+    let uploadAccount = account;
+    const token = async () => {
+      if (uploadAccount.remembered && uploadAccount.expiresAt < Date.now() + 30000) uploadAccount = await renewConnection(uploadAccount);
+      return activeYoutubeToken(uploadAccount);
+    };
     try {
       for (const original of unfinished) {
         abort.signal.throwIfAborted();
@@ -186,11 +221,11 @@ export default function CourseRecordingsTab() {
         };
         try {
           if (!url) {
-            url = await startYoutubeUpload(activeYoutubeToken(account), recordingTitle(current.lesson_date, current.course_title, part.part_no), size, abort.signal);
+            url = await startYoutubeUpload(await token(), recordingTitle(current.lesson_date, current.course_title, part.part_no), size, abort.signal);
             // Persist the session before any bytes leave the computer.
             await save("uploading");
           }
-          completed = await uploadYoutubeFile({ file: files[part.id], url, token: () => activeYoutubeToken(account), signal: abort.signal,
+          completed = await uploadYoutubeFile({ file: files[part.id], url, token, signal: abort.signal,
             progress: async (bytes) => { offset = bytes; await save("uploading"); } });
           offset = size; await save("processing");
           finished.push({ id: part.id, youtube_id: completed, channel_id: account.channelId });
@@ -204,7 +239,8 @@ export default function CourseRecordingsTab() {
       }
     } finally { setUploading(false); controller.current = null; }
     try {
-      const result = await syncVideos(finished, account);
+      if (finished.length) await token();
+      const result = await syncVideos(finished, uploadAccount);
       setNotice(result.some((item) => item.status === "failed") ? "影片已傳送，部分影片需要檢查" : result.some((item) => item.status === "processing")
         ? "影片已交給 YouTube 處理，可以關閉此頁" : "影片上傳完成");
     } catch { setNotice("影片已傳送，可以關閉此頁，稍後回來確認影片狀態"); }
@@ -218,14 +254,28 @@ export default function CourseRecordingsTab() {
     setNotice(archived ? "課程已封存，補課連結已停用" : share ? "補課連結已啟用" : "已更新課程設定");
   });
   const copy = (text: string) => run(async () => { await navigator.clipboard.writeText(text); setNotice("已複製"); });
+  const renewConnection = async (previous: YoutubeConnection) => {
+    const saved = await readRememberedYoutube();
+    if (!saved.connection) {
+      setConnection(null);
+      throw new Error("YouTube 授權需要重新確認。這次的上傳可保留進度，請重新連線再續傳。");
+    }
+    if (saved.connection.channelId !== previous.channelId) throw new Error("已記住的 YouTube 頻道變更，請確認頻道後再繼續");
+    setConnection(saved.connection);
+    return saved.connection;
+  };
   const getConnection = async (force = false) => {
     if (!force && connection && connection.expiresAt >= Date.now() + 30000) return connection;
+    if (!force && connection?.remembered) return renewConnection(connection);
     const abort = new AbortController(); authController.current = abort; setConnecting(true);
     try { const account = await connectYoutube(clientId, abort.signal); setConnection(account); return account; }
     finally { authController.current = null; setConnecting(false); }
   };
   const connect = () => run(async () => {
     await getConnection(true); setNotice("YouTube 頻道已連線");
+  });
+  const startRemembering = () => run(async () => {
+    await rememberYoutube(window.location.pathname === "/admin");
   });
   const submitRecording = () => run(async () => {
     const linked = source === "links";
@@ -277,15 +327,16 @@ export default function CourseRecordingsTab() {
     const account = await getConnection();
     await syncVideos(items, account); await load(); setNotice("已更新影片狀態");
   });
-  const canConnect = !!clientId && identityReady;
+  const canConnect = !restoringConnection && (Boolean(connection?.remembered) || (!!clientId && identityReady));
 
   return <section className="min-w-0 rounded-lg border border-slate-200 bg-white text-slate-800">
     <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-5 sm:px-6">
       <div><h2 className="flex items-center gap-2 text-2xl font-black"><Film className="h-6 w-6 text-blue-600" />課程錄影</h2>
-        <p className="mt-1 text-sm text-slate-500">{connection ? `YouTube · ${connection.channelTitle}` : clientId ? "YouTube 尚未連線" : "YouTube 尚未設定"}</p></div>
+        <p className="mt-1 text-sm text-slate-500">{restoringConnection ? "正在確認 YouTube 連線..." : connection ? `YouTube · ${connection.channelTitle}${connection.remembered ? "（已記住）" : ""}` : clientId || rememberConfigured ? "YouTube 尚未連線" : "YouTube 尚未設定"}</p></div>
       <div className="flex flex-wrap gap-2">
         <button type="button" className={button} title="YouTube 連線設定" aria-label="YouTube 連線設定" disabled={busy} onClick={() => setSettingsOpen(true)}><Settings size={18} /></button>
-        <button type="button" className={button} disabled={busy || !clientId || !identityReady} onClick={connect}><Link2 size={16} />{connecting ? "等待 Google 授權..." : connection ? "重新連線" : "連線 YouTube"}</button>
+        {!connection?.remembered && (rememberConfigured ? <button type="button" className={button} disabled={busy || hasDraft} onClick={startRemembering}><Link2 size={16} />記住 YouTube 連線</button>
+          : <button type="button" className={button} disabled={busy || !canConnect} onClick={connect}><Link2 size={16} />{connecting ? "等待 Google 授權..." : connection ? "重新連線" : "連線 YouTube"}</button>)}
         {connecting && <button type="button" className={button} onClick={() => authController.current?.abort()}><X size={16} />取消連線</button>}
         <button type="button" className={primary} disabled={busy || draftOpen} onClick={openDraft}><Plus size={17} />匯入課程影片</button>
       </div>
@@ -384,6 +435,11 @@ export default function CourseRecordingsTab() {
     </div>
     {settingsOpen && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"><section role="dialog" aria-modal="true" aria-label="YouTube 連線設定" className="w-full max-w-xl rounded-lg bg-white p-5 shadow-xl">
       <div className="mb-4 flex justify-between"><h3 className="text-lg font-bold">YouTube 連線設定</h3><button type="button" aria-label="關閉設定" onClick={() => setSettingsOpen(false)}><X size={20} /></button></div>
+      {connection?.remembered && <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-4">
+        <p className="text-sm font-bold">已記住 {connection.channelTitle}</p><button type="button" className={button} disabled={busy} onClick={() => void run(async () => {
+          await forgetRememberedYoutube(); setConnection(null); setSettingsOpen(false); setNotice("這台電腦已忘記 YouTube 連線");
+        })}>忘記此電腦的連線</button>
+      </div>}
       <label className="text-sm font-bold">Google OAuth 用戶端 ID<input className={`${field} mt-2`} value={clientDraft} placeholder="...apps.googleusercontent.com" onChange={(event) => setClientDraft(event.target.value)} /></label>
       {error && <p role="alert" className="mt-3 text-sm text-red-700">{error}</p>}
       <div className="mt-4 flex justify-end"><button type="button" className={primary} disabled={busy || !clientDraft.trim()} onClick={() => void run(async () => {

@@ -10,7 +10,7 @@ declare global {
     } } };
   }
 }
-export type YoutubeConnection = { accessToken: string; expiresAt: number; channelId: string; channelTitle: string };
+export type YoutubeConnection = { accessToken: string; expiresAt: number; channelId: string; channelTitle: string; remembered?: boolean };
 let identityLoading: Promise<void> | null = null;
 export function loadYoutubeIdentity() {
   if (window.google?.accounts.oauth2) return Promise.resolve();
@@ -109,15 +109,17 @@ export async function readUploadResponse(response: Response, size: number): Prom
   return { offset };
 }
 export async function uploadYoutubeFile(options: {
-  file: File; url: string; token: () => string; signal: AbortSignal;
+  file: File; url: string; token: () => string | Promise<string>; signal: AbortSignal;
   progress: (offset: number) => Promise<void>;
 }) {
   const { file, url, token, signal, progress } = options;
   if (!safeYoutubeUploadUrl(url)) throw new Error("YouTube 上傳網址不正確");
-  const request = (body: Blob | null, range: string) => fetch(url, {
-    method: "PUT", signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
-    headers: { Authorization: `Bearer ${token()}`, "Content-Type": "video/mp4", "Content-Range": range }, body,
-  });
+  const request = async (body: Blob | null, range: string) => {
+    signal.throwIfAborted();
+    const accessToken = await token();
+    return fetch(url, { method: "PUT", signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
+      headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "video/mp4", "Content-Range": range }, body });
+  };
   // Probe the server before resuming, including when the final response was lost.
   let state = await readUploadResponse(await request(null, `bytes */${file.size}`), file.size);
   if (state.videoId) return state.videoId;
