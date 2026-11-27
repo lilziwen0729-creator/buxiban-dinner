@@ -16,6 +16,8 @@ const id = (n) => `00000000-0000-0000-0000-${String(n).padStart(12, '0')}`;
 const scalar = async (sql, args = []) => (await db.query(sql, args)).rows[0]?.value;
 const files = [1, 2, 3].map((n) => ({ file_name: `camera_${n}.mp4`, file_size: 100, fingerprint: String(n).repeat(64) }));
 const create = (parts = files, recordingId = id(1)) => scalar("select create_course_recording($1,$2,'2026-11-21','國二數學','A',$3) as value", [recordingId, id(9), JSON.stringify(parts)]);
+const links = [{ video_id: 'abcdefghijk', status: 'ready' }, { video_id: '01234567890', status: 'processing' }];
+const addLinks = (items = links) => scalar("select add_course_recording_links($1,$2,'2026-11-21','國二數學','A','channel-test',$3) as value", [id(1), id(9), JSON.stringify(items)]);
 const parts = () => db.query('select * from recording_parts order by part_no').then((r) => r.rows);
 const claim = (part, lease = id(99), channel = 'channel-test') => scalar('select claim_recording_part($1,$2,$3) as value', [part, lease, channel]);
 const session = 'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&upload_id=test';
@@ -51,6 +53,18 @@ test('reject malformed dates, parts and invalid files', () => {
   for (const file of [{ name: 'x.exe', size: 1 }, { name: 'x.mp4', size: 0 }, { name: 'x.mp4', size: 274877906945 }]) assert.throws(() => helpers.validateRecordingFile(file));
   helpers.validateRecordingFile({ name: 'x.MP4', size: 100 });
 });
+test('pasted YouTube links preserve order and reject duplicate or foreign URLs', () => {
+  const first = 'https://youtu.be/abcdefghijk?si=example';
+  assert.deepEqual(helpers.parseYoutubeRecordingLinks(`\n ${first}\r\nhttps://www.youtube.com/watch?v=01234567890&t=5\nhttps://www.youtube.com/live/98765432100`),
+    ['abcdefghijk', '01234567890', '98765432100']);
+  assert.throws(() => helpers.parseYoutubeRecordingLinks(`${first}\nhttps://www.youtube.com/watch?v=abcdefghijk`), /重複/);
+  for (const link of ['http://youtu.be/abcdefghijk', 'https://youtube.com.bad/watch?v=abcdefghijk', 'https://user@youtu.be/abcdefghijk',
+    'https://youtu.be:444/abcdefghijk', 'https://www.youtube.com/playlist?v=abcdefghijk', 'https://example.com/video.mp4']) {
+    assert.throws(() => helpers.parseYoutubeRecordingLinks(`${first}\n${link}`), /P2/);
+  }
+  assert.throws(() => helpers.parseYoutubeRecordingLinks(''), /1 至 30/);
+  assert.throws(() => helpers.parseYoutubeRecordingLinks(Array(31).fill(first).join('\n')), /1 至 30/);
+});
 test('fingerprint detects same bytes after renaming and differs for other content', async () => {
   assert.equal(await helpers.recordingFingerprint(new File(['abc'], 'a.mp4')), await helpers.recordingFingerprint(new File(['abc'], 'renamed.mp4')));
   assert.notEqual(await helpers.recordingFingerprint(new File(['abc'], 'a.mp4')), await helpers.recordingFingerprint(new File(['xyz'], 'a.mp4')));
@@ -70,6 +84,27 @@ test('invalid or repeated parts roll back the whole lesson', async () => {
     await assert.rejects(create(invalid));
     assert.equal(await scalar('select count(*)::int as value from course_recordings'), 0);
   }
+});
+test('link import is atomic and idempotent with no upload jobs or fake file metadata', async () => {
+  await addLinks();
+  const recorded = await parts();
+  assert.deepEqual(recorded.map((p) => [p.part_no, p.youtube_id, p.status, p.file_size, p.file_name, p.fingerprint]),
+    links.map((p, index) => [index + 1, p.video_id, p.status, null, null, null]));
+  assert.equal((await claim(recorded[0].id)).youtube_id, links[0].video_id);
+  await assert.rejects(share(true), /每段影片/);
+  await db.query("select verify_recording_video($1,$2,'ready','')", [recorded[1].id, links[1].video_id]);
+  await addLinks();
+  await assert.rejects(addLinks([...links].reverse()), /已存在/);
+  await share(true);
+  assert.deepEqual((await shared()).parts.map((p) => p.videoId), links.map((p) => p.video_id));
+});
+test('invalid or duplicate links leave no partial records and require admin access', async () => {
+  for (const invalid of [[links[0], links[0]], [links[0], { video_id: 'bad', status: 'ready' }], [{ ...links[0], status: 'pending' }]]) {
+    await assert.rejects(addLinks(invalid));
+    assert.equal(await scalar('select count(*)::int as value from course_recordings'), 0);
+  }
+  await db.exec('set role anon');
+  await assert.rejects(addLinks(), /permission denied/);
 });
 test('lease prevents simultaneous upload and preserves original channel', async () => {
   await create(); const part = (await parts())[0];
@@ -164,12 +199,22 @@ test('upload creates unlisted videos with the exact agreed title', async (t) => 
   assert.match(mock.mock.calls[0].arguments[0], /notifySubscribers=false/);
 });
 test('only processed unlisted videos in the connected channel can be shared', async (t) => {
-  const video = { snippet: { channelId: 'channel-test' }, status: { uploadStatus: 'processed', privacyStatus: 'unlisted' } };
+  const video = { id: 'abcdefghijk', snippet: { channelId: 'channel-test' }, status: { uploadStatus: 'processed', privacyStatus: 'unlisted', embeddable: true } };
   t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [video] }));
   assert.equal((await upload.inspectYoutubeVideo('test', 'abcdefghijk', 'channel-test')).status, 'ready');
   video.status.privacyStatus = 'private';
   assert.equal((await upload.inspectYoutubeVideo('test', 'abcdefghijk', 'channel-test')).status, 'failed');
   await assert.rejects(upload.inspectYoutubeVideo('test', 'abcdefghijk', 'other'), /頻道/);
+  video.status.privacyStatus = 'unlisted'; video.status.embeddable = false;
+  assert.match((await upload.inspectYoutubeVideo('test', 'abcdefghijk', 'channel-test')).error, /嵌入/);
+});
+test('video checks use one request and keep pasted order even when YouTube returns a different order', async (t) => {
+  const video = (id, uploadStatus) => ({ id, snippet: { channelId: 'channel-test' }, status: { uploadStatus, privacyStatus: 'unlisted' } });
+  const request = t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [video('01234567890', 'uploaded'), video('abcdefghijk', 'processed')] }));
+  const result = await upload.inspectYoutubeVideos('test', ['abcdefghijk', '01234567890', '11111111111'], 'channel-test');
+  assert.deepEqual(result.map((item) => item.status), ['ready', 'processing', 'failed']);
+  assert.equal(result[2].missing, true);
+  assert.equal(request.mock.callCount(), 1);
 });
 
 function mockIdentity(t) {

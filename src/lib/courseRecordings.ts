@@ -1,6 +1,6 @@
 export type RecordingPart = {
-  id: string; recording_id: string; part_no: number; file_name: string; file_size: number;
-  fingerprint: string; status: "pending" | "uploading" | "paused" | "processing" | "ready" | "failed";
+  id: string; recording_id: string; part_no: number; file_name: string | null; file_size: number | null;
+  fingerprint: string | null; status: "pending" | "uploading" | "paused" | "processing" | "ready" | "failed";
   uploaded_bytes: number; upload_url: string | null; youtube_id: string | null;
   channel_id: string | null; error_message: string; lease_token?: string | null;
 };
@@ -11,8 +11,28 @@ export type CourseRecording = {
 };
 
 export const recordingStatus = {
-  pending: "待上傳", uploading: "上傳中", paused: "已暫停", processing: "YouTube 處理中", ready: "可觀看", failed: "待處理",
+  pending: "尚未傳送", uploading: "上傳中", paused: "已暫停", processing: "YouTube 處理中", ready: "可觀看", failed: "待處理",
 };
+export function parseYoutubeRecordingLinks(text: string) {
+  const links = text.trim().split(/\s+/).filter(Boolean);
+  if (!links.length || links.length > 30) throw new Error("請貼上 1 至 30 支 YouTube 影片網址");
+  const ids = links.map((link, index) => {
+    let id: string | null = null;
+    try {
+      const url = new URL(link);
+      if (url.protocol === "https:" && !url.port && !url.username && !url.password) {
+        if (url.hostname === "youtu.be") id = url.pathname.match(/^\/([^/]+)\/?$/)?.[1] ?? null;
+        else if (["youtube.com", "www.youtube.com", "m.youtube.com"].includes(url.hostname)) {
+          id = url.pathname === "/watch" ? url.searchParams.get("v") : url.pathname.match(/^\/(?:live|shorts)\/([^/]+)\/?$/)?.[1] ?? null;
+        }
+      }
+    } catch { /* Report the segment number below. */ }
+    if (!id || !/^[A-Za-z0-9_-]{11}$/.test(id)) throw new Error(`P${index + 1} 不是有效的 YouTube 影片網址`);
+    return id;
+  });
+  if (new Set(ids).size !== ids.length) throw new Error("有重複的 YouTube 影片，請確認段落順序");
+  return ids;
+}
 export function recordingTitle(date: string, course: string, part: number) {
   const name = course.trim().replace(/\s+/g, " ");
   const parsed = new Date(`${date}T00:00:00Z`);

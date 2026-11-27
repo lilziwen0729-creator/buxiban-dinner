@@ -39,6 +39,17 @@ create table if not exists public.recording_parts (
 create index if not exists course_recordings_date_idx on public.course_recordings(lesson_date desc);
 create unique index if not exists recording_parts_video_idx on public.recording_parts(recording_id,youtube_id) where youtube_id is not null;
 
+alter table public.recording_parts
+  alter column file_name drop not null,
+  alter column file_size drop not null,
+  alter column fingerprint drop not null;
+alter table public.recording_parts drop constraint if exists recording_parts_source_check;
+alter table public.recording_parts add constraint recording_parts_source_check check (
+  (file_name is not null and file_size is not null and fingerprint is not null)
+  or (file_name is null and file_size is null and fingerprint is null and youtube_id is not null
+    and channel_id is not null and uploaded_bytes=0 and upload_url is null and status in ('processing','ready','failed'))
+);
+
 -- Only existing password-authenticated administrators may access recording jobs.
 alter table public.recording_settings enable row level security;
 alter table public.course_recordings enable row level security;
@@ -80,6 +91,38 @@ begin
     insert into public.recording_parts(recording_id,part_no,file_name,file_size,fingerprint)
       values(p_id,v_position,v_part->>'file_name',(v_part->>'file_size')::bigint,v_part->>'fingerprint');
   end loop;
+  return p_id;
+end; $$;
+
+create or replace function public.add_course_recording_links(p_id uuid,p_course_id uuid,p_date date,p_title text,p_classroom text,p_channel text,p_parts jsonb)
+returns uuid language plpgsql security definer set search_path=public as $$
+declare v_existing public.course_recordings%rowtype; v_ids jsonb;
+begin
+  if auth.uid() is null then raise exception '請先登入管理員帳號'; end if;
+  if p_id is null or p_date is null or p_course_id is null or coalesce(length(p_channel),0) not between 1 and 100
+    or p_parts is null or jsonb_typeof(p_parts)<>'array' then raise exception '錄影連結資料不完整'; end if;
+  if jsonb_array_length(p_parts) not between 1 and 30 then raise exception '每堂課請貼上 1 至 30 支影片'; end if;
+  if exists(select 1 from jsonb_array_elements(p_parts) part where
+    coalesce(part->>'video_id','') !~ '^[A-Za-z0-9_-]{11}$'
+    or coalesce(part->>'status','') not in ('ready','processing')) then raise exception '影片連結或狀態不正確'; end if;
+  select jsonb_agg(part->'video_id' order by position) into v_ids
+    from jsonb_array_elements(p_parts) with ordinality as parts(part,position);
+
+  perform pg_advisory_xact_lock(hashtext('recording:'||p_id::text));
+  select * into v_existing from public.course_recordings where id=p_id;
+  if found then
+    if v_existing.course_id is distinct from p_course_id or v_existing.lesson_date<>p_date
+      or v_existing.course_title is distinct from btrim(p_title) or v_existing.classroom<>btrim(coalesce(p_classroom,''))
+      or (select jsonb_agg(to_jsonb(youtube_id) order by part_no) from public.recording_parts
+        where recording_id=p_id and file_name is null and channel_id=p_channel) is distinct from v_ids
+      then raise exception '此匯入紀錄已存在，請重新整理'; end if;
+    return p_id;
+  end if;
+  insert into public.course_recordings(id,course_id,lesson_date,course_title,classroom)
+    values(p_id,p_course_id,p_date,btrim(p_title),btrim(coalesce(p_classroom,'')));
+  insert into public.recording_parts(recording_id,part_no,youtube_id,channel_id,status)
+    select p_id,position,part->>'video_id',p_channel,part->>'status'
+    from jsonb_array_elements(p_parts) with ordinality as parts(part,position);
   return p_id;
 end; $$;
 
@@ -173,10 +216,10 @@ returns jsonb language sql security definer set search_path=public as $$
   and not exists(select 1 from public.recording_parts where recording_id=r.id and status<>'ready');
 $$;
 
-revoke all on function public.create_course_recording(uuid,uuid,date,text,text,jsonb),public.claim_recording_part(uuid,uuid,text),
+revoke all on function public.create_course_recording(uuid,uuid,date,text,text,jsonb),public.add_course_recording_links(uuid,uuid,date,text,text,text,jsonb),public.claim_recording_part(uuid,uuid,text),
   public.update_recording_upload(uuid,uuid,text,bigint,text,text,text),public.verify_recording_video(uuid,text,text,text),
   public.set_recording_visibility(uuid,boolean,boolean),public.recover_recording_part(uuid,text,text,boolean),public.get_recording_share(uuid) from public,anon,authenticated;
-grant execute on function public.create_course_recording(uuid,uuid,date,text,text,jsonb),public.claim_recording_part(uuid,uuid,text),
+grant execute on function public.create_course_recording(uuid,uuid,date,text,text,jsonb),public.add_course_recording_links(uuid,uuid,date,text,text,text,jsonb),public.claim_recording_part(uuid,uuid,text),
   public.update_recording_upload(uuid,uuid,text,bigint,text,text,text),public.verify_recording_video(uuid,text,text,text),
   public.set_recording_visibility(uuid,boolean,boolean),public.recover_recording_part(uuid,text,text,boolean) to authenticated;
 grant execute on function public.get_recording_share(uuid) to anon,authenticated;

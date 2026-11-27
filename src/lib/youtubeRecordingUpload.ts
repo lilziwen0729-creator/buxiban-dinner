@@ -134,13 +134,25 @@ export async function uploadYoutubeFile(options: {
   throw new Error("YouTube 已接收影片，請重試以確認完成狀態");
 }
 export async function inspectYoutubeVideo(token: string, videoId: string, channelId: string) {
-  const data = await youtubeJson(`videos?part=status,snippet,processingDetails&id=${encodeURIComponent(videoId)}`, token);
-  const video = data.items?.[0];
-  if (!video || video.snippet?.channelId !== channelId) throw new Error("找不到此頻道的影片，請確認連線帳號及影片連結");
-  const status = video.status;
-  if (status?.uploadStatus === "failed" || status?.uploadStatus === "rejected" || status?.uploadStatus === "deleted") {
-    return { status: "failed" as const, error: "YouTube 未接受這支影片，請至 YouTube 工作室檢查" };
-  }
-  if (status?.privacyStatus !== "unlisted") return { status: "failed" as const, error: "影片須設為「不公開」才能建立補課連結，請至 YouTube 工作室調整" };
-  return { status: status?.uploadStatus === "processed" ? "ready" as const : "processing" as const, error: "" };
+  const [result] = await inspectYoutubeVideos(token, [videoId], channelId);
+  if (result.missing) throw new Error(result.error);
+  return { status: result.status, error: result.error };
+}
+
+export async function inspectYoutubeVideos(token: string, videoIds: string[], channelId: string, signal?: AbortSignal) {
+  if (!videoIds.length) return [];
+  type Video = { id: string; snippet?: { channelId?: string }; status?: { uploadStatus?: string; privacyStatus?: string; embeddable?: boolean } };
+  const data = await youtubeJson(`videos?part=status,snippet&id=${encodeURIComponent(videoIds.join(","))}`, token,
+    AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(30000)]));
+  const videos = new Map<string, Video>((data.items || []).map((video: Video) => [video.id, video]));
+  return videoIds.map((id) => {
+    const video = videos.get(id);
+    if (!video || video.snippet?.channelId !== channelId) return { status: "failed" as const, missing: true,
+      error: "找不到此頻道的影片，請確認連線帳號及影片連結" };
+    const status = video.status;
+    if (["failed", "rejected", "deleted"].includes(status?.uploadStatus || "")) return { status: "failed" as const, error: "YouTube 未接受這支影片，請至 YouTube 工作室檢查" };
+    if (status?.privacyStatus !== "unlisted") return { status: "failed" as const, error: "影片須設為「不公開」才能建立補課連結，請至 YouTube 工作室調整" };
+    if (status.embeddable === false) return { status: "failed" as const, error: "影片未允許嵌入，請至 YouTube 工作室調整" };
+    return { status: status.uploadStatus === "processed" ? "ready" as const : "processing" as const, error: "" };
+  });
 }
