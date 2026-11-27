@@ -9,6 +9,7 @@ const moduleUrl = (source) => 'data:text/javascript;base64,' + Buffer.from(ts.tr
 }).outputText).toString('base64');
 const helperUrl = moduleUrl(readFileSync(new URL('../src/lib/courseRecordings.ts', import.meta.url), 'utf8'));
 const helpers = await import(helperUrl);
+const loginDestination = await import(moduleUrl(readFileSync(new URL('../src/lib/adminLoginDestination.ts', import.meta.url), 'utf8')));
 const upload = await import(moduleUrl(readFileSync(new URL('../src/lib/youtubeRecordingUpload.ts', import.meta.url), 'utf8')
   .replace('"./courseRecordings"', JSON.stringify(helperUrl))));
 const db = new PGlite();
@@ -47,6 +48,13 @@ test('exact user title format and numeric file order, not copy timestamps', () =
   assert.deepEqual(helpers.sortRecordingFiles([{ name: '10.mp4' }, { name: '2.mp4' }, { name: '1.mp4' }]).map((f) => f.name), ['1.mp4', '2.mp4', '10.mp4']);
   assert.deepEqual(helpers.moveRecordingPart([1, 2, 3], 2, -1), [1, 3, 2]);
   assert.deepEqual(helpers.moveRecordingPart([1, 2, 3], 0, -1), [1, 2, 3]);
+});
+test('standalone recordings login returns to its own page and rejects arbitrary destinations', () => {
+  const { COURSE_RECORDINGS_LOGIN, COURSE_RECORDINGS_PATH, getAdminLoginDestination } = loginDestination;
+  assert.equal(getAdminLoginDestination(new URL(COURSE_RECORDINGS_LOGIN, 'https://local.test').search), COURSE_RECORDINGS_PATH);
+  for (const search of ['', '?next=https://external.test/', '?next=//external.test', '?next=/teacher', '?next=/admin/course-recordings?foo=bar']) {
+    assert.equal(getAdminLoginDestination(search), '/admin');
+  }
 });
 test('reject malformed dates, parts and invalid files', () => {
   for (const args of [['2026-02-30', 'Math', 1], ['2026-11-21', '', 1], ['2026-11-21', '<test>', 1], ['2026-11-21', 'Math', 0], ['2026-11-21', 'Math', 31]]) assert.throws(() => helpers.recordingTitle(...args));

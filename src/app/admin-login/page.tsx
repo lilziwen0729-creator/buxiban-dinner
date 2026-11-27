@@ -3,6 +3,7 @@
 import { useState } from "react";
 import Image from "next/image";
 import { supabase } from "@/lib/supabase";
+import { getAdminLoginDestination } from "@/lib/adminLoginDestination";
 
 export default function AdminLoginPage() {
   const [email, setEmail] = useState("");
@@ -26,7 +27,7 @@ export default function AdminLoginPage() {
       return;
     }
 
-    window.location.href = "/admin";
+    window.location.replace(getAdminLoginDestination(window.location.search));
   };
 
   return (
