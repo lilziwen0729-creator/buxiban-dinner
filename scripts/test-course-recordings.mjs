@@ -56,6 +56,20 @@ test('standalone recordings login returns to its own page and rejects arbitrary 
     assert.equal(getAdminLoginDestination(search), '/admin');
   }
 });
+test('desktop shortcut opens only the standalone recordings app with valid icons', () => {
+  const { COURSE_RECORDINGS_PATH, COURSE_RECORDINGS_MANIFEST } = loginDestination;
+  const manifest = JSON.parse(readFileSync(new URL(`../public${COURSE_RECORDINGS_MANIFEST}`, import.meta.url), 'utf8'));
+  assert.equal(manifest.id, COURSE_RECORDINGS_PATH);
+  assert.equal(manifest.start_url, COURSE_RECORDINGS_PATH);
+  assert.equal(manifest.scope, COURSE_RECORDINGS_PATH);
+  assert.equal(manifest.display, 'standalone');
+  assert.deepEqual(manifest.icons.map((icon) => icon.sizes), ['192x192', '512x512']);
+  for (const { src, sizes } of manifest.icons) {
+    const data = readFileSync(new URL(`../public${src}`, import.meta.url));
+    assert.equal(data.subarray(1, 4).toString(), 'PNG');
+    assert.equal(`${data.readUInt32BE(16)}x${data.readUInt32BE(20)}`, sizes);
+  }
+});
 test('reject malformed dates, parts and invalid files', () => {
   for (const args of [['2026-02-30', 'Math', 1], ['2026-11-21', '', 1], ['2026-11-21', '<test>', 1], ['2026-11-21', 'Math', 0], ['2026-11-21', 'Math', 31]]) assert.throws(() => helpers.recordingTitle(...args));
   for (const file of [{ name: 'x.exe', size: 1 }, { name: 'x.mp4', size: 0 }, { name: 'x.mp4', size: 274877906945 }]) assert.throws(() => helpers.validateRecordingFile(file));

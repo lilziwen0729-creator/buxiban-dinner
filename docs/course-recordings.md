@@ -2,6 +2,8 @@
 
 Admin navigation: `admin?tab=courseRecordings` under 教務成績.
 
+Use 新增桌面捷徑 in the recordings toolbar to install 方華課程錄影 on another computer. The web app manifest always launches `/admin/course-recordings` in its own window, with the same administrator sign-in and remembered YouTube connection for that browser profile. Browsers without an in-page prompt can install the standalone page through the Chrome menu. Existing Windows shortcuts continue to work.
+
 ## Setup
 
 1. Apply `database/course_recordings.sql` to the existing Supabase project. The migration is additive and repeatable. Reapply it to enable direct YouTube link import on an existing installation.

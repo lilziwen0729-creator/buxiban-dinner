@@ -17,6 +17,6 @@ export default function StandaloneCourseRecordings() {
   }, []);
 
   return <main className="mx-auto min-h-screen w-full max-w-7xl px-3 py-4 sm:px-6 sm:py-6">
-    {authorized ? <CourseRecordingsTab /> : <p role="status" className="py-12 text-center text-sm text-slate-600">正在確認管理員身分...</p>}
+    {authorized ? <CourseRecordingsTab standalone /> : <p role="status" className="py-12 text-center text-sm text-slate-600">正在確認管理員身分...</p>}
   </main>;
 }

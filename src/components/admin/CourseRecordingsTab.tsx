@@ -8,6 +8,7 @@ import { availableContactCourses, pickContactCourse, type ContactBookCourse } fr
 import { formatRecordingSize, moveRecordingPart, parseYoutubeRecordingLinks, recordingFingerprint, recordingShareMessage, recordingStatus, recordingTitle, sortRecordingFiles, validateRecordingFile, type CourseRecording, type RecordingPart } from "@/lib/courseRecordings";
 import { activeYoutubeToken, connectYoutube, inspectYoutubeVideo, inspectYoutubeVideos, loadYoutubeIdentity, startYoutubeUpload, uploadYoutubeFile, type YoutubeConnection } from "@/lib/youtubeRecordingUpload";
 import { forgetRememberedYoutube, readRememberedYoutube, rememberYoutube } from "@/lib/rememberedYoutube";
+import CourseRecordingShortcut from "./CourseRecordingShortcut";
 
 const field = "min-w-0 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-base text-slate-900 outline-none focus:border-blue-500 disabled:bg-slate-100";
 const button = "inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed";
@@ -25,7 +26,7 @@ const rememberErrors: Record<string, string> = {
 };
 type DraftFile = { key: string; file: File; fingerprint: string };
 
-export default function CourseRecordingsTab() {
+export default function CourseRecordingsTab({ standalone = false }: { standalone?: boolean }) {
   const [courses, setCourses] = useState<ContactBookCourse[]>([]);
   const [records, setRecords] = useState<CourseRecording[]>([]);
   const [loading, setLoading] = useState(true);
@@ -392,6 +393,7 @@ export default function CourseRecordingsTab() {
       <input aria-label="搜尋課程錄影" placeholder="課程、日期、教室" className={`${field} flex-1 basis-48`} value={search} onChange={(event) => setSearch(event.target.value)} />
       <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={includeArchived} disabled={busy} onChange={(event) => { setIncludeArchived(event.target.checked); setShareDraft(null); }} />含封存</label>
       <button type="button" className={button} disabled={busy || loading} aria-label="重新整理課程錄影" title="重新整理" onClick={() => void load()}><RefreshCw size={17} /></button>
+      <CourseRecordingShortcut standalone={standalone} disabled={busy || draftOpen} className={button} />
     </div>
     <div className="grid min-w-0 lg:grid-cols-[minmax(220px,0.8fr)_minmax(0,2fr)]">
       <nav aria-label="課程錄影清單" className="max-h-80 overflow-y-auto border-b border-slate-200 lg:max-h-[720px] lg:border-r lg:border-b-0">

@@ -1,0 +1,15 @@
+{
+  "id": "/admin/course-recordings",
+  "start_url": "/admin/course-recordings",
+  "scope": "/admin/course-recordings",
+  "name": "方華課程錄影",
+  "short_name": "方華課程錄影",
+  "lang": "zh-Hant-TW",
+  "display": "standalone",
+  "background_color": "#fdf4f7",
+  "theme_color": "#ffffff",
+  "icons": [
+    { "src": "/images/recordings-icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/images/recordings-icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

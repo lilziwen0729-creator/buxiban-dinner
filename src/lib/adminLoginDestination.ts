@@ -1,4 +1,5 @@
 export const COURSE_RECORDINGS_PATH = "/admin/course-recordings";
+export const COURSE_RECORDINGS_MANIFEST = "/course-recordings.webmanifest";
 export const COURSE_RECORDINGS_LOGIN = `/admin-login?next=${encodeURIComponent(COURSE_RECORDINGS_PATH)}`;
 
 export function getAdminLoginDestination(search: string) {
