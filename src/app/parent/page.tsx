@@ -6,6 +6,7 @@ import liff from "@line/liff";
 import { supabase } from "@/lib/supabase";
 import { getTaipeiHour, getTaipeiShortWeekday, getTaipeiWeekday, getToday } from "@/lib/date";
 import { logOperation } from "@/lib/operationLog";
+import { leaveScopeLabels, isAllDayLeaveRecord, type ParentLeaveScope } from "@/lib/leaveScope";
 import OrderSettings from "@/components/parent/OrderSettings";
 import StudentInfo, { ParentLeavePanel } from "@/components/parent/StudentInfo";
 import type { ParentStudentInfo } from "@/lib/parentStudentInfo";
@@ -52,6 +53,7 @@ export default function ParentPage() {
   const [bindCredential, setBindCredential] = useState("");
   const [isBinding, setIsBinding] = useState(false);
   const [savingFixedDays, setSavingFixedDays] = useState(false);
+  const [savingLeave, setSavingLeave] = useState(false);
   const [taipeiHour, setTaipeiHour] = useState(getTaipeiHour());
 
   const isLocked = taipeiHour >= 13;
@@ -79,9 +81,10 @@ export default function ParentPage() {
 
     const updatedStudents = await Promise.all(
       studentList.map(async (student): Promise<Student> => {
-        const [orderResult, attendanceResult] = await Promise.all([
+        const [orderResult, attendanceResult, leaveResult] = await Promise.all([
           supabase.from("orders").select("id").eq("student_id", student.id).eq("order_date", today).or("cancelled.eq.false,cancelled.is.null").maybeSingle(),
           supabase.from("attendance_logs").select("status").eq("student_id", student.id).eq("date", today).is("course_id", null).maybeSingle(),
+          supabase.from("leave_records").select("metadata").eq("student_id", student.id).eq("leave_date", today).maybeSingle(),
         ]);
         if (orderResult.error) throw orderResult.error;
         if (attendanceResult.error) throw attendanceResult.error;
@@ -92,7 +95,7 @@ export default function ParentPage() {
           fixed_days_off: fixedDays,
           enrollment_status: student.enrollment_status || "active",
           today_cancelled: !orderResult.data,
-          today_leave: attendanceResult.data?.status === "leave",
+          today_leave: attendanceResult.data?.status === "leave" || (leaveResult.data !== null && isAllDayLeaveRecord(leaveResult.data)),
           auto_ordered: fixedDays.includes(todayWeek),
         };
       })
@@ -203,15 +206,16 @@ export default function ParentPage() {
     return () => controller.abort();
   }, [selectedId, infoMonth, infoRevision]);
 
-  const handleLeaveToday = async () => {
+  const handleLeaveToday = async (scope: ParentLeaveScope) => {
     const selectedStudent = students.find(s => s.id === selectedId);
-    if (!selectedStudent) return;
-    const leaveMessage = isLocked
-      ? `確定要為【${selectedStudent.name}】請假嗎？\n已到 13:00，系統只會登記請假，不會取消今日訂餐。`
-      : `確定要為【${selectedStudent.name}】請假嗎？\n13:00 前請假會同步取消今日訂餐；若已扣款，會自動退費並留下交易紀錄。`;
-    if (!confirm(leaveMessage)) return;
+    if (!selectedStudent || savingLeave) return;
+    const label = leaveScopeLabels[scope];
+    const impact = scope === "all_day"
+      ? `今日所有課程請假。${isLocked ? "已到 13:00，保留今日訂餐。" : "同步取消未領取的今日訂餐。"}`
+      : scope === "meal_only" ? "只取消今日訂餐，點名不變。" : "不影響其他課程點名與訂餐。";
+    if (!confirm(`確定為【${selectedStudent.name}】登記「${label}」？\n${impact}`)) return;
 
-    setLoading(true);
+    setSavingLeave(true);
 
     try {
       const lineAccessToken = liff.getAccessToken();
@@ -222,7 +226,7 @@ export default function ParentPage() {
           "Content-Type": "application/json",
           Authorization: `Bearer ${lineAccessToken}`,
         },
-        body: JSON.stringify({ studentId: selectedId }),
+        body: JSON.stringify({ studentId: selectedId, scope }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "請假處理失敗");
@@ -239,23 +243,25 @@ export default function ParentPage() {
       const keptOrder = Boolean(result.kept_order);
 
       await logOperation({
-        action: "leave_create",
-        targetType: "leave_record",
+        action: scope === "meal_only" ? "order_cancel" : "leave_create",
+        targetType: scope === "meal_only" ? "order" : "leave_record",
         targetId: selectedId,
         targetName: selectedStudent.name,
         studentId: selectedId,
         studentName: selectedStudent.name,
-        metadata: { source: "parent", cancelledOrder, refunded, refundAmount, keptOrder },
+        metadata: { source: "parent", scope, cancelledOrder, refunded, refundAmount, keptOrder },
       });
 
-      alert(data.before_cutoff ? "今日請假已完成，並已同步處理今日訂餐。" : "今日請假已完成。已到 13:00，今日訂餐保留。");
-      await refreshStudentStatus(students, selectedId);
+      const mealMessage = refunded ? `已退回餐費 $${refundAmount}。`
+        : cancelledOrder ? "今日訂餐已取消。" : keptOrder ? "今日訂餐已保留。" : "";
+      alert(`${label}已完成。${mealMessage}`);
       setInfoRevision((revision) => revision + 1);
+      await refreshStudentStatus(students, selectedId);
     } catch (err: any) {
       console.error("請假處理失敗", err);
       alert("請假處理失敗：" + err.message);
     } finally {
-      setLoading(false);
+      setSavingLeave(false);
     }
   };
 
@@ -285,7 +291,7 @@ export default function ParentPage() {
 
   const toggleTodayOrder = async () => {
     const selectedStudent = students.find(s => s.id === selectedId);
-    if (!selectedStudent || isLocked) return;
+    if (!selectedStudent || isLocked || selectedStudent.today_leave) return;
     const today = getToday();
     setLoading(true);
     try {
@@ -463,7 +469,8 @@ export default function ParentPage() {
             month={infoMonth} onMonthChange={setInfoMonth} onNavigate={setTab}
             onRetry={() => setInfoRevision((revision) => revision + 1)} />
         )}
-        {tab === "leave" && <ParentLeavePanel name={currentStudent.name} todayLeave={Boolean(currentStudent.today_leave)}
+        {tab === "leave" && <ParentLeavePanel key={currentStudent.id} name={currentStudent.name} todayLeave={Boolean(currentStudent.today_leave)}
+          hasMeal={!currentStudent.today_cancelled} isLocked={isLocked} saving={savingLeave}
           info={currentInfo} month={infoMonth} onMonthChange={setInfoMonth}
           onLeave={handleLeaveToday} loading={infoLoading} error={infoError}
           onRetry={() => setInfoRevision((revision) => revision + 1)} />}

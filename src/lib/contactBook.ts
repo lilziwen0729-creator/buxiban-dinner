@@ -1,4 +1,5 @@
 import { courseSeriesKey } from "./courseSeries";
+import { isExamStudyCourse } from "./courseCategory";
 
 export type ContactBookCourse = {
   id: string;
@@ -42,7 +43,7 @@ export function availableContactCourses(courses: ContactBookCourse[], date: stri
   if (!weekday) return [];
   return courses.filter((course) => course.is_active !== false
     && (!course.start_date || course.start_date <= date)
-    && (scope === "all" || course.day_of_week === weekday))
+    && (isExamStudyCourse(course) ? course.start_date === date : scope === "all" || course.day_of_week === weekday))
     .sort((a, b) => (a.start_time || "").localeCompare(b.start_time || "")
       || a.name.localeCompare(b.name, "zh-Hant") || a.day_of_week - b.day_of_week);
 }

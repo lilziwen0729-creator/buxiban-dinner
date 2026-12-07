@@ -52,13 +52,13 @@ export default function OrderSettings({ student, isLocked, onToggleToday, onTogg
 
         <button
           onClick={onToggleToday}
-          disabled={isLocked}
+          disabled={isLocked || student.today_leave}
           className={`mt-4 w-full rounded-2xl py-4 text-lg font-black shadow-lg transition ${
-            isLocked ? "bg-gray-300 text-gray-500 cursor-not-allowed" 
+            isLocked || student.today_leave ? "bg-gray-300 text-gray-500 cursor-not-allowed"
             : student.today_cancelled ? "bg-green-600 text-white" : "bg-red-500 text-white"
           }`}
         >
-          {isLocked ? "今日已截止修改" : student.today_cancelled ? "我要點今天的餐" : "取消今日訂餐"}
+          {student.today_leave ? "今日已全天請假" : isLocked ? "今日已截止修改" : student.today_cancelled ? "我要點今天的餐" : "取消今日訂餐"}
         </button>
 
       </div>

@@ -1,31 +1,14 @@
 import { NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabaseAdmin";
+import { isParentLeaveScope } from "@/lib/leaveScope";
 
 type LeaveRequest = {
-  studentId?: string;
+  studentId?: unknown;
+  scope?: unknown;
 };
 
 type LineProfile = {
   userId: string;
-};
-
-const getTaipeiDateTime = () => {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Taipei",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(new Date());
-  const value = (type: Intl.DateTimeFormatPartTypes) =>
-    parts.find((part) => part.type === type)?.value || "";
-
-  return {
-    date: `${value("year")}-${value("month")}-${value("day")}`,
-    hour: Number(value("hour")),
-  };
 };
 
 const getLineProfile = async (accessToken: string) => {
@@ -53,10 +36,11 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "無法驗證 LINE 身分，請重新登入" }, { status: 401 });
     }
 
-    const body = (await req.json()) as LeaveRequest;
-    const studentId = body.studentId?.trim();
-    if (!studentId) {
-      return NextResponse.json({ error: "缺少學生資料" }, { status: 400 });
+    const body = (await req.json().catch(() => null)) as LeaveRequest | null;
+    const studentId = typeof body?.studentId === "string" ? body.studentId.trim() : "";
+    const scope = body?.scope === undefined ? "all_day" : body.scope;
+    if (!/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(studentId) || !isParentLeaveScope(scope)) {
+      return NextResponse.json({ error: "學生資料或請假類型不正確" }, { status: 400 });
     }
 
     const supabase = getSupabaseAdmin();
@@ -77,21 +61,14 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "此學生目前不是在班狀態" }, { status: 409 });
     }
 
-    const taipeiNow = getTaipeiDateTime();
-    const beforeCutoff = taipeiNow.hour < 13;
-    const { data, error } = await supabase.rpc("register_parent_leave_atomic", {
+    const { data, error } = await supabase.rpc("register_parent_scoped_leave", {
       p_student_id: studentId,
-      p_leave_date: taipeiNow.date,
-      p_before_cutoff: beforeCutoff,
-      p_student_name: student.name,
+      p_scope: scope,
     });
+    if (error?.code === "P0001") return NextResponse.json({ error: error.message }, { status: 409 });
     if (error) throw error;
 
-    return NextResponse.json({
-      ...(data as Record<string, unknown>),
-      before_cutoff: beforeCutoff,
-      leave_date: taipeiNow.date,
-    });
+    return NextResponse.json(data);
   } catch (error) {
     const message = error instanceof Error ? error.message : "請假處理失敗";
     console.error("家長請假 API 失敗", error);

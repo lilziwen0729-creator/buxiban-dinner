@@ -16,7 +16,7 @@ alter table public.courses alter column course_category set default 'primary_tut
 alter table public.courses alter column course_category set not null;
 alter table public.courses drop constraint if exists courses_course_category_check;
 alter table public.courses add constraint courses_course_category_check
-  check (course_category in ('primary_tutoring', 'primary_math', 'primary_english', 'primary_talent', 'junior'));
+  check (course_category in ('primary_tutoring', 'primary_exam_study', 'primary_math', 'primary_english', 'primary_talent', 'junior'));
 
 create index if not exists courses_course_category_idx on public.courses(course_category);
 notify pgrst, 'reload schema';

@@ -12,6 +12,7 @@ import {
 
 const englishCategoryLabels: Record<CourseCategory, string> = {
   primary_tutoring: "Primary Tutoring",
+  primary_exam_study: "Primary Exam Study",
   primary_math: "Primary Math",
   primary_english: "Primary English",
   primary_talent: "Primary Enrichment",
@@ -41,6 +42,7 @@ export default function PrimaryAttendance({
   handleBatchArrive,
   handleBatchLeave,
   cancelLeave,
+  allDayLeaveIds = new Set<string>(),
   cancelArrive,
   cancelDeparture,
   updateStudentStatus,
@@ -50,7 +52,8 @@ export default function PrimaryAttendance({
   void setSelectedGrade;
   const teacherLanguage = language as TeacherLanguage;
   const category = courseCategory as CourseCategory;
-  const compactActions = category === "primary_math" || category === "primary_talent";
+  const examStudy = category === "primary_exam_study";
+  const compactActions = examStudy || category === "primary_math" || category === "primary_talent";
   const alwaysShowEnglishName = category === "primary_english";
   const selectedCourse = primaryCourses.find((course: any) => course.id === selectedPrimaryCourseId);
   const tx = (zh: string, en: string) => teacherText(teacherLanguage, zh, en);
@@ -84,7 +87,7 @@ export default function PrimaryAttendance({
             {primaryCourses.length > 0 ? (
               primaryCourses.map((course: any) => (
                 <option key={course.id} value={course.id}>
-                  {formatTeacherGrade(course.grade || tx("未分級", "Not set"), teacherLanguage)} · {course.name} ({formatTeacherWeekday(course.day_of_week, teacherLanguage)})
+                  {formatTeacherGrade(course.grade || tx("未分級", "Not set"), teacherLanguage)} · {course.name} ({examStudy ? course.start_time?.slice(0, 5) : formatTeacherWeekday(course.day_of_week, teacherLanguage)})
                 </option>
               ))
             ) : (
@@ -101,10 +104,13 @@ export default function PrimaryAttendance({
               <span className="text-sm opacity-50"> / {p_stats?.expected ?? p_stats?.total ?? 0}</span>
             </div>
           </div>
-          <div className="flex flex-col items-center justify-center rounded-2xl border border-green-100 bg-green-50 p-3">
+          {examStudy ? <div className="flex flex-col items-center justify-center rounded-2xl border border-amber-100 bg-amber-50 p-3">
+            <span className="mb-1 text-[10px] font-bold text-amber-700">{tx("今日請假", "Absent Today")}</span>
+            <span className="text-2xl font-black text-amber-700">{p_leave.length + p_pre_leave.length}</span>
+          </div> : <div className="flex flex-col items-center justify-center rounded-2xl border border-green-100 bg-green-50 p-3">
             <span className="mb-1 text-[10px] font-bold text-green-600">{tx("今日領餐", "Meals Collected")}</span>
             <div className="font-black text-green-600"><span className="text-2xl">{p_stats?.meals || 0}</span></div>
-          </div>
+          </div>}
           {!compactActions && (
             <div className="flex flex-col items-center justify-center rounded-2xl border border-red-100 bg-red-50 p-3">
               <span className="mb-1 text-[10px] font-bold text-red-500">{tx("作業未完", "Homework Pending")}</span>
@@ -114,7 +120,7 @@ export default function PrimaryAttendance({
         </div>
       </div>
 
-      {selectedPrimaryCourseId && (
+      {selectedPrimaryCourseId && !examStudy && (
         <CourseProgressPanel
           key={selectedPrimaryCourseId}
           courseId={selectedPrimaryCourseId}
@@ -156,11 +162,11 @@ export default function PrimaryAttendance({
               )}
               <div className={`mt-2 grid gap-2 md:col-span-2 xl:col-span-1 2xl:col-span-2 ${handleBatchLeave ? "md:grid-cols-2" : ""}`}>
                 <button onClick={() => handleBatchArrive?.(selectedPrimaryCourseId)} disabled={selectedIds.length === 0} className={`w-full rounded-2xl py-4 font-black text-white transition-all ${selectedIds.length > 0 ? "bg-rose-500 shadow-lg shadow-rose-100 active:scale-95" : "bg-slate-300"}`}>
-                  {tx("批次確認到班", "Confirm Check-in")} ({selectedIds.length})
+                  {examStudy ? tx("確認留班到班", "Check In for Study") : tx("批次確認到班", "Confirm Check-in")} ({selectedIds.length})
                 </button>
                 {handleBatchLeave && (
                   <button onClick={() => handleBatchLeave?.(selectedPrimaryCourseId)} disabled={selectedIds.length === 0} className={`w-full rounded-2xl py-4 font-black transition-all ${selectedIds.length > 0 ? "bg-amber-100 text-amber-700 hover:bg-amber-200 active:scale-95" : "bg-slate-100 text-slate-300"}`}>
-                    {tx("登記請假", "Mark Absent")} ({selectedIds.length})
+                    {tx("本課請假", "Excuse This Class")} ({selectedIds.length})
                   </button>
                 )}
               </div>
@@ -241,6 +247,7 @@ export default function PrimaryAttendance({
                     {p_leave.map((student: any) => (
                       <span key={student.id} className="inline-flex items-center gap-2 rounded-lg bg-white px-3 py-1.5 text-sm font-bold text-red-400 shadow-sm">
                         {displayName(student)}
+                        <span className="text-xs font-bold text-red-600">{allDayLeaveIds.has(student.id) ? tx("全天", "All day") : tx("本課", "This class")}</span>
                         {cancelLeave && <button type="button" onClick={() => cancelLeave?.(student.id, selectedPrimaryCourseId)} className="rounded-md bg-red-50 px-2 py-0.5 text-xs font-black text-red-500 hover:bg-red-100">{tx("取消", "Cancel")}</button>}
                       </span>
                     ))}

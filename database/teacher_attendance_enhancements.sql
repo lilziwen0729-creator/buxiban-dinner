@@ -32,7 +32,7 @@ alter table public.courses
 
 alter table public.courses
   add constraint courses_course_category_check
-  check (course_category in ('primary_tutoring', 'primary_math', 'primary_english', 'primary_talent', 'junior'));
+  check (course_category in ('primary_tutoring', 'primary_exam_study', 'primary_math', 'primary_english', 'primary_talent', 'junior'));
 
 create index if not exists courses_course_category_idx
   on public.courses(course_category);

@@ -139,6 +139,14 @@ npm run lint
 -- database/accounting_atomic.sql
 ```
 
+### 段考留班與單堂請假
+
+部署前先在 Supabase SQL Editor 執行 `database/scoped_attendance_leave.sql`。依賴現有的課程排課、課程分類、固定到班 (`student_attendance_schedule.sql`)、餐費調帳原子程序 (`transaction_editing.sql`) 和指定日期訂餐 (`meal_order_overrides.sql`)。更新只新增欄位、調整允許的課程分類與加入請假程序，不會改寫既有點名或取消訂單。
+
+在「課程排課」新增「國小段考留班」，設定那一天的日期與時間，並勾選實際參加的學生。留班只出現在指定日期的管理員／老師點名；原全科安親名單不變。
+
+全天請假使用 `leave_records`；單堂請假只標記該課程的 `attendance_logs`。全天／單堂請假不覆蓋已到班的紀錄。家長可選孩子當天有排課的留班、數學及美語；只有全天請假或單獨停餐會處理餐費，限 13:00 前且尚未領餐。取消全天請假不會自動恢復已取消的訂餐。
+
 ### 取消訂餐更新
 
 先在 Supabase SQL Editor 執行最新版 `database/accounting_atomic.sql`，再部署前端。此檔可重複執行，會新增扣款金額快照、交易與訂單關聯，以及限登入管理員使用的取消／退款程序；不會取消或退款現有訂單。

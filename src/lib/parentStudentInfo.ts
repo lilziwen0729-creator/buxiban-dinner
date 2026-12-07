@@ -1,3 +1,5 @@
+import type { TodayLeaveOptions } from "./leaveScope";
+
 export type ParentCourse = {
   id: string;
   name: string;
@@ -38,7 +40,7 @@ export function groupParentCourses(courses: ParentCourse[]): ParentCourseGroup[]
 
 export type AttendanceDay = {
   date: string;
-  status: "present" | "leave" | "pending";
+  status: "present" | "leave" | "partial_leave" | "pending";
   details: string[];
 };
 
@@ -69,6 +71,7 @@ export type ScoreTrend = {
 };
 
 export type ParentLeave = {
+  key: string;
   date: string;
   reason: string | null;
   cancelledOrder: boolean;
@@ -83,6 +86,7 @@ export type ParentStudentInfo = {
   scores: ParentScore[];
   trends: ScoreTrend[];
   leaves: ParentLeave[];
+  todayLeaveOptions: TodayLeaveOptions | null;
 };
 
 type AttendanceSource = {
@@ -110,9 +114,11 @@ export function summarizeAttendance(
     const day = getDay(log.date);
     const present = ["arrived", "homework_done", "left"].includes(log.status);
     if (present) day.status = "present";
-    else if (log.status === "leave" && day.status !== "present") day.status = "leave";
+    else if (log.status === "leave" && day.status !== "present" && day.status !== "leave") {
+      day.status = log.course_id ? "partial_leave" : "leave";
+    }
 
-    const course = log.course_id ? courseNames.get(log.course_id) || "課程" : "課輔";
+    const course = log.course_id ? courseNames.get(log.course_id) || "課程" : log.status === "leave" ? "全天" : "課輔";
     const label = log.status === "leave" ? "請假" : present ? "到班" : "未到";
     const detail = `${course}・${label}`;
     if (!day.details.includes(detail)) day.details.push(detail);

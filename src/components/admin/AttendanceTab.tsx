@@ -4,13 +4,13 @@ import { useCallback, useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import { fetchAllStudentCourses } from "@/lib/studentCourses";
 import { getTaipeiNow, getToday } from "@/lib/date";
-import { saveLeaveRecord } from "@/lib/leaveRecord";
+import { isAllDayLeaveRecord } from "@/lib/leaveScope";
 import { logOperation } from "@/lib/operationLog";
 import { undoAttendanceDeparture } from "@/lib/attendanceDeparture";
 import { authenticatedFetch } from "@/lib/authenticatedFetch";
 import { isStudentExpectedOnWeekday } from "@/lib/attendanceSchedule";
 import { isCourseActive } from "@/lib/courseActivity";
-import { getCourseAttendanceSection, getCourseCategoryLabel, resolveCourseCategory, type CourseCategory } from "@/lib/courseCategory";
+import { getCourseAttendanceSection, getCourseCategoryLabel, isCourseScheduledOnDate, resolveCourseCategory, type CourseCategory } from "@/lib/courseCategory";
 import { teacherText, type TeacherLanguage } from "@/lib/teacherLanguage";
 
 // 👉 引入我們剛剛拆開的兩個畫面積木 (確保路徑正確)
@@ -92,23 +92,12 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
     if (courseId) return log.course_id === courseId;
     return !log.course_id;
   };
-  const parseDateInput = (value: string) => new Date(`${value}T00:00:00+08:00`);
-  const formatDateInput = (date: Date) => {
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, "0");
-    const day = String(date.getDate()).padStart(2, "0");
-    return `${year}-${month}-${day}`;
-  };
-  const getWeekdayFromDate = (value: string) => {
-    const weekday = parseDateInput(value).getDay();
-    return weekday === 0 ? 7 : weekday;
-  };
   const getDateRange = (fromDate: string, toDate: string) => {
-    const start = parseDateInput(fromDate);
-    const end = parseDateInput(toDate);
+    const start = new Date(`${fromDate}T00:00:00Z`);
+    const end = new Date(`${toDate}T00:00:00Z`);
     const dates: string[] = [];
-    for (const cursor = new Date(start); cursor <= end; cursor.setDate(cursor.getDate() + 1)) {
-      dates.push(formatDateInput(cursor));
+    for (const cursor = new Date(start); cursor <= end; cursor.setUTCDate(cursor.getUTCDate() + 1)) {
+      dates.push(cursor.toISOString().slice(0, 10));
       if (dates.length > 90) break;
     }
     return dates;
@@ -132,7 +121,7 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
     return () => window.clearTimeout(timer);
   }, [selectedCourseId, scoreRecords]);
 
-  const fetchData = useCallback(async (d: number) => {
+  const fetchData = useCallback(async () => {
     setLoading(true);
     const today = getToday();
     try {
@@ -158,7 +147,7 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
       setScoreRecords(scoreRes.data || []);
 
       {
-        const todays = (courseRes.data || []).filter(c => isCourseActive(c) && c.day_of_week === d);
+        const todays = (courseRes.data || []).filter(c => isCourseActive(c) && isCourseScheduledOnDate(c, today));
         const primaryTodays = sortPrimaryCourses(todays.filter((course) => getCourseAttendanceSection(course) === "primary" && resolveCourseCategory(course) === systemMode));
         const juniorTodays = todays.filter((course) => getCourseAttendanceSection(course) === "junior");
         setSelectedPrimaryCourseId((previousId) => {
@@ -189,12 +178,31 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
 
   useEffect(() => {
     const mountTimer = window.setTimeout(() => setMounted(true), 0);
-    const dataTimer = window.setTimeout(() => void fetchData(dayOfWeek), 0);
+    const dataTimer = window.setTimeout(() => void fetchData(), 0);
     return () => {
       window.clearTimeout(mountTimer);
       window.clearTimeout(dataTimer);
     };
-  }, [dayOfWeek, fetchData, selectedGrade, systemMode]);
+  }, [fetchData, selectedGrade]);
+
+  useEffect(() => {
+    if (scoresOnly) return;
+    let active = true;
+    const refreshRosterStatus = async () => {
+      const today = getToday();
+      const [logs, leaves] = await Promise.all([
+        supabase.from("attendance_logs").select("*").eq("date", today),
+        supabase.from("leave_records").select("student_id, reason, metadata").eq("leave_date", today),
+      ]);
+      if (!active || logs.error || leaves.error) return;
+      setAttendanceLogs(logs.data || []);
+      setLeaveRecords(leaves.data || []);
+    };
+    const timer = window.setInterval(() => void refreshRosterStatus(), 20000);
+    const onFocus = () => void refreshRosterStatus();
+    window.addEventListener("focus", onFocus);
+    return () => { active = false; window.clearInterval(timer); window.removeEventListener("focus", onFocus); };
+  }, [scoresOnly]);
 
   const sendLineNotify = async (studentIds: string[], action: "arrived" | "homework" | "left", mode: "primary" | "junior") => {
     const targetStudents = students.filter(s => studentIds.includes(s.id));
@@ -275,48 +283,28 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
       return [...prev, { student_id: studentId, date: today, course_id: courseId, status: newStatus }];
     });
     try {
-      let query = supabase.from("attendance_logs").select("id").eq("student_id", studentId).eq("date", today);
+      let query = supabase.from("attendance_logs").select("id,status").eq("student_id", studentId).eq("date", today);
       if (courseId) query = query.eq("course_id", courseId);
       else query = query.is("course_id", null);
 
-      const { data: existingLog } = await query.maybeSingle();
+      const { data: existingLog, error } = await query.maybeSingle();
+      if (error) throw error;
+      if (existingLog?.status === "leave") throw new Error(tx("此學生已請假，請重新整理。", "This student is on leave. Refresh the roster."));
       const payload = { status: newStatus, ...(newStatus === 'arrived' && { arrival_time: new Date().toISOString() }), ...(newStatus === 'homework_done' && { homework_time: new Date().toISOString() }), ...(newStatus === 'left' && { leave_time: new Date().toISOString() }) };
 
-      const writeResult = existingLog
-        ? await supabase.from("attendance_logs").update(payload).eq("id", existingLog.id)
-        : await supabase.from("attendance_logs").insert({ student_id: studentId, date: today, course_id: courseId, ...payload });
+      const writeQuery = existingLog
+        ? supabase.from("attendance_logs").update(payload).eq("id", existingLog.id).neq("status", "leave")
+        : supabase.from("attendance_logs").insert({ student_id: studentId, date: today, course_id: courseId, ...payload });
+      const writeResult = await writeQuery.select("id").maybeSingle();
       if (writeResult.error) throw writeResult.error;
-
-      if (newStatus === "leave") {
-        const student = students.find((item) => item.id === studentId);
-        await saveLeaveRecord({
-          leaveDate: today,
-          studentId,
-          studentName: student?.name,
-          source: "admin",
-          cancelledOrder: false,
-          refunded: false,
-          refundAmount: 0,
-          keptOrder: orders.some((order) => order.student_id === studentId),
-          metadata: { course_id: courseId },
-        });
-        await logOperation({
-          action: "leave_create",
-          targetType: "leave_record",
-          targetId: studentId,
-          targetName: student?.name,
-          studentId,
-          studentName: student?.name,
-          metadata: { source: "admin", course_id: courseId },
-        });
-      }
+      if (!writeResult.data) throw new Error(tx("點名狀態已變更，請重新確認。", "Attendance has changed. Check the roster again."));
 
       if (newStatus === "homework_done") await sendLineNotify([studentId], "homework", "primary");
       if (newStatus === "left") await sendLineNotify([studentId], "left", systemMode === "junior" ? "junior" : "primary");
     } catch (err: any) {
       console.error("更新狀態失敗:", err);
       alert(tx("點名狀態更新失敗：", "Attendance update failed: ") + (err?.message || tx("請稍後再試", "Please try again")));
-      await fetchData(dayOfWeek);
+      await fetchData();
     }
   };
 
@@ -335,17 +323,28 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
 
     try {
       const promises = selectedIds.map(async (id) => {
-        let query = supabase.from("attendance_logs").select("id").eq("student_id", id).eq("date", today);
+        let query = supabase.from("attendance_logs").select("id,status").eq("student_id", id).eq("date", today);
         if (courseId) query = query.eq("course_id", courseId);
         else query = query.is("course_id", null);
-        const { data: existingLog } = await query.maybeSingle();
+        const { data: existingLog, error } = await query.maybeSingle();
+        if (error) throw error;
+        if (existingLog?.status === "leave") throw new Error(tx("名單有學生已請假，請重新整理。", "A student has registered leave. Refresh the roster."));
         const payload = { status: 'arrived', arrival_time: new Date().toISOString() };
-        if (existingLog) return supabase.from("attendance_logs").update(payload).eq("id", existingLog.id);
-        else return supabase.from("attendance_logs").insert({ student_id: id, date: today, course_id: courseId, ...payload });
+        const writeQuery = existingLog
+          ? supabase.from("attendance_logs").update(payload).eq("id", existingLog.id).neq("status", "leave")
+          : supabase.from("attendance_logs").insert({ student_id: id, date: today, course_id: courseId, ...payload });
+        const result = await writeQuery.select("id").maybeSingle();
+        if (!result.data && !result.error) throw new Error(tx("名單有學生已請假，請重新確認。", "A student has registered leave. Check the roster again."));
+        return result;
       });
       const writeResults = await Promise.all(promises);
       const writeError = writeResults.find((result) => result?.error)?.error;
       if (writeError) throw writeError;
+      if (systemMode === "primary_exam_study") {
+        alert(tx(`已登記留班到班 ${selectedIds.length} 位。`, `Checked in ${selectedIds.length} student(s) for exam study.`));
+        setSelectedIds([]);
+        return;
+      }
       const notifyResult = await sendLineNotify(selectedIds, "arrived", systemMode === "junior" ? "junior" : "primary");
       alert(tx(
         `到班登記完成 ${selectedIds.length} 位。LINE 成功 ${notifyResult.sent} 則、失敗 ${notifyResult.failed} 則、未綁定略過 ${notifyResult.skipped} 位。`,
@@ -355,7 +354,7 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
     } catch (err: any) {
       console.error("批次簽到失敗:", err);
       alert(tx("批次簽到失敗：", "Batch check-in failed: ") + (err?.message || tx("請稍後再試", "Please try again")));
-      await fetchData(dayOfWeek);
+      await fetchData();
     }
   };
 
@@ -393,96 +392,48 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
     } catch (err: any) {
       console.error("取消簽到失敗:", err);
       alert(tx("取消簽到失敗：", "Unable to undo check-in: ") + (err?.message || tx("請稍後再試", "Please try again")));
-      await fetchData(dayOfWeek);
+      await fetchData();
     }
   };
 
   const handleBatchLeave = async (courseId: string | null = null) => {
-    if (selectedIds.length === 0) return;
+    if (selectedIds.length === 0 || !courseId) return;
     const today = getToday();
-    const targetStudents = students.filter((student) => selectedIds.includes(student.id));
-    if (!confirm(`確定要將 ${targetStudents.length} 位學生登記為今日請假嗎？`)) return;
-
-    setAttendanceLogs(prev => {
-      let next = [...prev];
-      selectedIds.forEach(id => {
-        const exists = next.find(l => logMatchesScope(l, id, courseId));
-        if (exists) next = next.map(l => logMatchesScope(l, id, courseId) ? { ...l, status: "leave", course_id: courseId } : l);
-        else next.push({ student_id: id, date: today, course_id: courseId, status: "leave" });
-      });
-      return next;
-    });
+    const course = courses.find((item) => item.id === courseId);
+    if (!confirm(`確定替 ${selectedIds.length} 位學生登記「${course?.name || "本課程"}」請假？其他課程及訂餐不變。`)) return;
 
     try {
-      const writeResults = await Promise.all(selectedIds.map(async (id) => {
-        let query = supabase.from("attendance_logs").select("id").eq("student_id", id).eq("date", today);
-        if (courseId) query = query.eq("course_id", courseId);
-        else query = query.is("course_id", null);
-        const { data: existingLog } = await query.maybeSingle();
-        const payload = { status: "leave" };
-        const writeResult = existingLog
-          ? await supabase.from("attendance_logs").update(payload).eq("id", existingLog.id)
-          : await supabase.from("attendance_logs").insert({ student_id: id, date: today, course_id: courseId, ...payload });
-        if (writeResult.error) return writeResult;
-
-        const student = students.find((item) => item.id === id);
-        await saveLeaveRecord({
-          leaveDate: today,
-          studentId: id,
-          studentName: student?.name,
-          source: "admin",
-          reason: "後台人工登記",
-          cancelledOrder: false,
-          refunded: false,
-          refundAmount: 0,
-          keptOrder: orders.some((order) => order.student_id === id),
-          metadata: { course_id: courseId },
-        });
-        await logOperation({
-          action: "leave_create",
-          targetType: "leave_record",
-          targetId: id,
-          targetName: student?.name,
-          studentId: id,
-          studentName: student?.name,
-          metadata: { source: "admin_manual", course_id: courseId },
-        });
-        return writeResult;
-      }));
-      const writeError = writeResults.find((result) => result?.error)?.error;
-      if (writeError) throw writeError;
-      alert(`已登記請假 ${targetStudents.length} 位。`);
+      const { error } = await supabase.rpc("register_staff_attendance_leave", {
+        p_student_ids: selectedIds, p_from: today, p_to: today, p_course_id: courseId,
+      });
+      if (error) throw error;
+      void logOperation({ action: "leave_create", targetType: "course", targetId: courseId, targetName: course?.name,
+        metadata: { scope: "course", date: today, student_ids: selectedIds } });
       setSelectedIds([]);
+      await fetchData();
     } catch (err: any) {
       console.error("批次請假失敗:", err);
       alert("批次請假失敗：" + (err?.message || "請稍後再試"));
-      await fetchData(dayOfWeek);
+      await fetchData();
     }
   };
 
   const cancelLeave = async (studentId: string, courseId: string | null = null) => {
     const student = students.find((item) => item.id === studentId);
-    if (!confirm(`確定取消【${student?.name || "此學生"}】今日請假，改回待簽到嗎？`)) return;
+    const allDay = allDayLeaveIds.has(studentId);
+    if (!confirm(allDay
+      ? `確定取消【${student?.name || "此學生"}】的全天請假？個別課程請假仍保留，已取消的訂餐不會恢復。`
+      : `確定取消【${student?.name || "此學生"}】的本課請假？`)) return;
     const today = getToday();
-    setAttendanceLogs(prev => prev.filter((log) => !logMatchesScope(log, studentId, courseId)));
 
     try {
-      let logQuery = supabase.from("attendance_logs").delete().eq("student_id", studentId).eq("date", today).eq("status", "leave");
-      if (courseId) logQuery = logQuery.eq("course_id", courseId);
-      else logQuery = logQuery.is("course_id", null);
-      const { error: logError } = await logQuery;
-      if (logError) throw logError;
-
-      const { error: leaveError } = await supabase
-        .from("leave_records")
-        .delete()
-        .eq("leave_date", today)
-        .eq("student_id", studentId);
-      if (leaveError) throw leaveError;
+      const { error } = await supabase.rpc("clear_staff_attendance_leave", { p_student_id: studentId, p_date: today, p_course_id: allDay ? null : courseId });
+      if (error) throw error;
+      await fetchData();
     } catch (err: any) {
       console.error("取消請假失敗:", err);
       alert("取消請假失敗：" + (err?.message || "請稍後再試"));
-      await fetchData(dayOfWeek);
+      await fetchData();
     }
   };
 
@@ -524,103 +475,18 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
 
     setPreLeaveSaving(true);
     try {
-      const courseIdsByStudentDate = new Map<string, string[]>();
-      preLeaveStudentIds.forEach((studentId) => {
-        leaveDates.forEach((leaveDate) => {
-          const weekday = getWeekdayFromDate(leaveDate);
-          const courseIds = studentCourses
-            .filter((relation) => {
-              if (relation.student_id !== studentId) return false;
-              if (relation.start_date && relation.start_date > leaveDate) return false;
-              const course = courses.find((item) => item.id === relation.course_id && isCourseActive(item));
-              if (!course) return false;
-              if (course.start_date && course.start_date > leaveDate) return false;
-              if (course.day_of_week !== weekday) return false;
-              return getCourseAttendanceSection(course) !== "hidden";
-            })
-            .map((relation) => relation.course_id);
-          courseIdsByStudentDate.set(`${studentId}:${leaveDate}`, Array.from(new Set(courseIds)));
-        });
+      const { error } = await supabase.rpc("register_staff_attendance_leave", {
+        p_student_ids: targetStudents.map((student) => student.id),
+        p_from: preLeaveFromDate,
+        p_to: preLeaveToDate,
+        p_reason: preLeaveReason.trim() || "預先請假",
+        p_pre_leave: true,
       });
+      if (error) throw error;
+      void logOperation({ action: "leave_create", targetType: "leave_record", targetName: "全天／預先請假",
+        metadata: { scope: "all_day", from_date: preLeaveFromDate, to_date: preLeaveToDate, students: targetStudents.length } });
 
-      const { data: existingLogs, error: existingError } = await supabase
-        .from("attendance_logs")
-        .select("id, student_id, date, course_id")
-        .in("student_id", preLeaveStudentIds)
-        .in("date", leaveDates);
-      if (existingError) throw existingError;
-
-      const existingMap = new Map(
-        (existingLogs || []).map((log: any) => [`${log.student_id}:${log.date}:${log.course_id || "none"}`, log.id])
-      );
-      const updateIds: string[] = [];
-      const insertRows: any[] = [];
-      preLeaveStudentIds.forEach((studentId) => {
-        leaveDates.forEach((leaveDate) => {
-          const courseIds = courseIdsByStudentDate.get(`${studentId}:${leaveDate}`) || [];
-          const targets = courseIds.length > 0 ? courseIds : [null];
-          targets.forEach((courseId) => {
-            const key = `${studentId}:${leaveDate}:${courseId || "none"}`;
-            const existingId = existingMap.get(key);
-            if (existingId) {
-              updateIds.push(existingId);
-            } else {
-              insertRows.push({
-                student_id: studentId,
-                date: leaveDate,
-                course_id: courseId,
-                status: "leave",
-              });
-            }
-          });
-        });
-      });
-
-      if (updateIds.length > 0) {
-        const { error } = await supabase
-          .from("attendance_logs")
-          .update({ status: "leave", arrival_time: null, homework_time: null, leave_time: null })
-          .in("id", updateIds);
-        if (error) throw error;
-      }
-      if (insertRows.length > 0) {
-        const { error } = await supabase.from("attendance_logs").insert(insertRows);
-        if (error) throw error;
-      }
-
-      await Promise.all(targetStudents.flatMap((student) =>
-        leaveDates.map((leaveDate) => saveLeaveRecord({
-          leaveDate,
-          studentId: student.id,
-          studentName: student.name,
-          source: "admin",
-          reason: preLeaveReason.trim() || "預先請假",
-          cancelledOrder: false,
-          refunded: false,
-          refundAmount: 0,
-          keptOrder: false,
-          metadata: {
-            source: "admin_pre_leave",
-            course_ids: courseIdsByStudentDate.get(`${student.id}:${leaveDate}`) || [],
-          },
-        }))
-      ));
-      await logOperation({
-        action: "leave_create",
-        targetType: "leave_record",
-        targetName: "預先請假",
-        metadata: {
-          source: "admin_pre_leave",
-          from_date: preLeaveFromDate,
-          to_date: preLeaveToDate,
-          dates: leaveDates.length,
-          students: targetStudents.length,
-          inserted_logs: insertRows.length,
-          updated_logs: updateIds.length,
-        },
-      });
-
-      if (leaveDates.includes(getToday())) await fetchData(dayOfWeek);
+      if (leaveDates.includes(getToday())) await fetchData();
       setPreLeaveStudentIds([]);
       setPreLeaveReason("");
       alert(`已完成預先請假：${targetStudents.length} 位、${leaveDates.length} 天。`);
@@ -659,7 +525,7 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
     } catch (err: any) {
       console.error("全班下課失敗:", err);
       alert(tx("全班離班更新失敗：", "Unable to dismiss the class: ") + (err?.message || tx("請稍後再試", "Please try again")));
-      await fetchData(dayOfWeek);
+      await fetchData();
     }
   };
 
@@ -870,12 +736,23 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
   const toggleSelection = (id: string) => setSelectedIds(prev => prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]);
 
   // --- 資料過濾 ---
-  const primaryCourses = sortPrimaryCourses(courses.filter((course) => isCourseActive(course) && course.day_of_week === dayOfWeek
+  const attendanceDate = getToday();
+  const primaryCourses = sortPrimaryCourses(courses.filter((course) => isCourseActive(course) && isCourseScheduledOnDate(course, attendanceDate)
     && getCourseAttendanceSection(course) === "primary" && resolveCourseCategory(course) === systemMode));
   const juniorCourses = courses.filter((course) => getCourseAttendanceSection(course) === "junior");
-  const primaryCourseStudentIds = studentCourses.filter(sc => sc.course_id === selectedPrimaryCourseId).map(sc => sc.student_id);
-  const primaryStudents = students.filter(s => primaryCourseStudentIds.includes(s.id) && isStudentExpectedOnWeekday(s, dayOfWeek));
-  const primaryLogFor = (studentId: string) => attendanceLogs.find(l => logMatchesScope(l, studentId, selectedPrimaryCourseId));
+  const visiblePrimaryCourseId = primaryCourses.find((course) => course.id === selectedPrimaryCourseId)?.id || primaryCourses[0]?.id || "";
+  const primaryCourseStudentIds = new Set(studentCourses.filter(sc => sc.course_id === visiblePrimaryCourseId
+    && (!sc.start_date || sc.start_date <= attendanceDate)).map(sc => sc.student_id));
+  const primaryStudents = students.filter(s => primaryCourseStudentIds.has(s.id) && (systemMode === "primary_exam_study" || isStudentExpectedOnWeekday(s, dayOfWeek)));
+  const allDayLeaveIds = new Set([
+    ...leaveRecords.filter(isAllDayLeaveRecord).map((record) => record.student_id),
+    ...attendanceLogs.filter((log) => !log.course_id && log.status === "leave").map((log) => log.student_id),
+  ]);
+  const courseLogFor = (studentId: string, courseId: string) => {
+    const log = attendanceLogs.find(l => logMatchesScope(l, studentId, courseId));
+    return allDayLeaveIds.has(studentId) && (!log || log.status === "pending") ? { status: "leave" } : log;
+  };
+  const primaryLogFor = (studentId: string) => courseLogFor(studentId, visiblePrimaryCourseId);
   const preLeaveStudentIdSet = new Set(
     leaveRecords
       .filter((record) => record?.metadata?.source === "admin_pre_leave" || record?.reason === "預先請假")
@@ -900,7 +777,7 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
   const courseStudents = students.filter(s => courseStudentIds.includes(s.id) && isStudentExpectedOnWeekday(s, dayOfWeek));
   const selectedCourseScoreRecords = scoreRecords.filter(score => score.course_id === selectedCourseId && score.exam_date === getToday());
   const selectedCourseScoreHistory = scoreRecords.filter(score => score.course_id === selectedCourseId);
-  const juniorLogFor = (studentId: string) => attendanceLogs.find(l => logMatchesScope(l, studentId, selectedCourseId));
+  const juniorLogFor = (studentId: string) => courseLogFor(studentId, selectedCourseId);
   const j_pending = courseStudents.filter(s => !juniorLogFor(s.id) || juniorLogFor(s.id)?.status === 'pending');
   const j_arrived = courseStudents.filter(s => ['arrived', 'homework_done'].includes(juniorLogFor(s.id)?.status));
   const j_left = courseStudents.filter(s => juniorLogFor(s.id)?.status === 'left');
@@ -923,7 +800,7 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
             onClick={() => setShowPreLeavePlanner(true)}
             className="rounded-2xl bg-white px-5 py-3 text-sm font-black text-rose-600 shadow-sm ring-1 ring-rose-100 transition hover:bg-rose-50"
           >
-            預先請假
+            全天／預先請假
           </button>
         </div>
       )}
@@ -934,8 +811,8 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
           <div className="mb-4 flex flex-col gap-2 lg:flex-row lg:items-end lg:justify-between">
             <div>
               <p className="text-xs font-black uppercase tracking-widest text-rose-500">Leave Planner</p>
-              <h3 className="mt-1 text-xl font-black text-slate-950">預先請假</h3>
-              <p className="mt-1 text-sm font-bold text-slate-500">可一次登記多天請假；到該日期會自動進入請假名單，不會出現在待簽到。</p>
+              <h3 className="mt-1 text-xl font-black text-slate-950">全天／預先請假</h3>
+              <p className="mt-1 text-sm font-bold text-slate-500">所有課程請假。預先登記或今日 13:00 前會同步取消未領餐的訂單。</p>
             </div>
             <div className="flex flex-wrap gap-2">
               <button
@@ -1023,9 +900,12 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
       )}
       
       {!scoresOnly && (
-        <div role="tablist" aria-label={tx("點名課程類型", "Attendance class type")} className="mb-5 grid grid-cols-2 gap-2 rounded-[1.5rem] border border-slate-100 bg-white p-3 shadow-sm sm:gap-3 xl:grid-cols-4">
+        <div role="tablist" aria-label={tx("點名課程類型", "Attendance class type")} className="mb-5 grid grid-cols-2 gap-2 rounded-[1.5rem] border border-slate-100 bg-white p-3 shadow-sm sm:grid-cols-3 sm:gap-3 xl:grid-cols-5">
           <button type="button" role="tab" aria-selected={systemMode === "primary_tutoring"} onClick={() => {setSystemMode("primary_tutoring"); setSelectedIds([]);}} className={`min-h-24 rounded-lg px-3 py-4 text-left transition-all sm:px-5 ${systemMode === "primary_tutoring" ? "bg-rose-500 text-white shadow-lg shadow-rose-100" : "bg-rose-50/60 text-slate-500 hover:bg-rose-100"}`}>
-            <span className="block text-base font-black sm:text-lg">{tx("國小課輔", "Primary Tutoring")}</span><span className={`mt-1 block text-xs font-bold sm:text-sm ${systemMode === "primary_tutoring" ? "text-rose-100" : "text-slate-400"}`}>{tx("點名、作業、離班", "Attendance, homework, departure")}</span>
+            <span className="block text-base font-black sm:text-lg">{tx("國小全科安親", "Primary Tutoring")}</span><span className={`mt-1 block text-xs font-bold sm:text-sm ${systemMode === "primary_tutoring" ? "text-rose-100" : "text-slate-400"}`}>{tx("點名、作業、離班", "Attendance, homework, departure")}</span>
+          </button>
+          <button type="button" role="tab" aria-selected={systemMode === "primary_exam_study"} onClick={() => {setSystemMode("primary_exam_study"); setSelectedIds([]);}} className={`min-h-24 rounded-lg px-3 py-4 text-left transition-colors sm:px-5 ${systemMode === "primary_exam_study" ? "bg-violet-700 text-white" : "bg-violet-50 text-slate-600 hover:bg-violet-100"}`}>
+            <span className="block text-base font-black sm:text-lg">{tx("國小段考留班", "Primary Exam Study")}</span><span className={`mt-1 block text-xs font-bold sm:text-sm ${systemMode === "primary_exam_study" ? "text-violet-100" : "text-slate-500"}`}>{tx("留班點名", "Study session attendance")}</span>
           </button>
           <button type="button" role="tab" aria-selected={systemMode === "primary_math"} onClick={() => {setSystemMode("primary_math"); setSelectedIds([]);}} className={`min-h-24 rounded-lg px-3 py-4 text-left transition-all sm:px-5 ${systemMode === "primary_math" ? "bg-sky-600 text-white shadow-lg shadow-sky-100" : "bg-sky-50 text-slate-500 hover:bg-sky-100"}`}>
             <span className="block text-base font-black sm:text-lg">{tx("國小數學素養班", "Primary Math")}</span><span className={`mt-1 block text-xs font-bold sm:text-sm ${systemMode === "primary_math" ? "text-sky-100" : "text-slate-400"}`}>{tx("課程點名、進度紀錄", "Attendance and progress")}</span>
@@ -1045,7 +925,7 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
           <PrimaryAttendance 
             primaryGrades={primaryGrades} selectedGrade={selectedGrade} setSelectedGrade={setSelectedGrade} setSelectedIds={setSelectedIds}
             primaryCourses={primaryCourses}
-            selectedPrimaryCourseId={selectedPrimaryCourseId}
+            selectedPrimaryCourseId={visiblePrimaryCourseId}
             setSelectedPrimaryCourseId={setSelectedPrimaryCourseId}
             sectionTitle={getCourseCategoryLabel({ course_category: systemMode })}
             courseCategory={systemMode}
@@ -1055,7 +935,7 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
             cancelArrive={cancelArrive}
             cancelDeparture={cancelDeparture}
             handleBatchLeave={allowAdminLeave ? handleBatchLeave : undefined}
-            cancelLeave={allowAdminLeave ? cancelLeave : undefined}
+            cancelLeave={allowAdminLeave ? cancelLeave : undefined} allDayLeaveIds={allDayLeaveIds}
             updateStudentStatus={updateStudentStatus} attendanceLogs={attendanceLogs}
           />
         ) : (
@@ -1067,7 +947,7 @@ export default function AttendanceTab({ mode = "attendance", allowAdminLeave = t
             toggleSelection={toggleSelection} handleBatchArrive={handleBatchArrive} cancelArrive={cancelArrive} handleBulkLeaveJunior={handleBulkLeaveJunior}
             cancelDeparture={cancelDeparture}
             handleBatchLeave={allowAdminLeave ? handleBatchLeave : undefined}
-            cancelLeave={allowAdminLeave ? cancelLeave : undefined}
+            cancelLeave={allowAdminLeave ? cancelLeave : undefined} allDayLeaveIds={allDayLeaveIds}
             currentScores={currentScores} handleScoreChange={handleScoreChange} saveScores={saveScores} exportToCSV={exportToCSV}
             scoreMeta={scoreMeta}
             handleScoreMetaChange={handleScoreMetaChange}

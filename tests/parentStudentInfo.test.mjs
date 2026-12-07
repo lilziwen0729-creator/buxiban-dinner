@@ -29,6 +29,12 @@ test("attendance counts each day once and keeps a leave without a course log", (
   assert.deepEqual(days[0].details, ["英文班・到班", "數學班・到班"]);
 });
 
+test("a study session absence does not turn into an all-day absence", () => {
+  const names = new Map([["study", "小四段考留班"]]);
+  const days = summarizeAttendance([{ date: "2026-12-07", status: "leave", course_id: "study" }], [], names);
+  assert.deepEqual(days, [{ date: "2026-12-07", status: "partial_leave", details: ["小四段考留班・請假"] }]);
+});
+
 test("score trends use comparable subjects and handle a zero previous score", () => {
   const courses = new Map([["english", "英文班"]]);
   const rows = [

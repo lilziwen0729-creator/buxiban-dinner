@@ -4,12 +4,14 @@ import { useEffect, useMemo, useState } from "react";
 import { getTaipeiNow, getToday } from "@/lib/date";
 import { supabase } from "@/lib/supabase";
 import { isStudentExpectedOnDate, type AttendanceScheduleMode } from "@/lib/attendanceSchedule";
+import { isExamStudyCourse } from "@/lib/courseCategory";
 
 type Course = {
   id: string;
   name: string;
   grade: string | null;
   day_of_week: number;
+  course_category?: string | null;
   start_date?: string | null;
   start_time: string | null;
   end_time: string | null;
@@ -91,7 +93,7 @@ export default function CourseAttendanceReportTab() {
   const fetchData = async () => {
     setLoading(true);
     const [courseRes, studentRes, relationResWithStartDate, logRes] = await Promise.all([
-      supabase.from("courses").select("id, name, grade, day_of_week, start_date, start_time, end_time, created_at").order("day_of_week").order("start_time"),
+      supabase.from("courses").select("id, name, grade, day_of_week, start_date, start_time, end_time, created_at, course_category").order("day_of_week").order("start_time"),
       supabase.from("students").select("id, name, grade, enrollment_status, attendance_schedule_mode, attendance_schedule_days"),
       supabase.from("student_courses").select("student_id, course_id, start_date, created_at"),
       supabase
@@ -117,6 +119,10 @@ export default function CourseAttendanceReportTab() {
   };
 
   const getCourseDates = (course: Course, targetMonth = month, fromDate = "") => {
+    if (isExamStudyCourse(course)) {
+      const date = course.start_date;
+      return date && date.slice(0, 7) === targetMonth && date <= getToday() && date >= fromDate ? [date] : [];
+    }
     const [year, monthNumber] = targetMonth.split("-").map(Number);
     const firstDay = new Date(year, monthNumber - 1, 1);
     const lastDay = new Date(year, monthNumber, 0);
@@ -148,7 +154,7 @@ export default function CourseAttendanceReportTab() {
       enrolledRelations.map((item) => {
         const student = studentMap.get(item.student_id);
         const validDates = getCourseDates(course, month, getStudentCourseStartDate(course, item))
-          .filter((date) => !student || isStudentExpectedOnDate(student, date));
+          .filter((date) => isExamStudyCourse(course) || !student || isStudentExpectedOnDate(student, date));
         return [item.student_id, validDates];
       })
     );

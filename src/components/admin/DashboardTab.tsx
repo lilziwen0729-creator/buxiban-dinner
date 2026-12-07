@@ -7,6 +7,7 @@ import { getToday } from "@/lib/date";
 import { downloadTaskCalendar } from "@/lib/calendar";
 import { logOperation } from "@/lib/operationLog";
 import { supabase } from "@/lib/supabase";
+import { isAllDayLeaveRecord } from "@/lib/leaveScope";
 import { isStudentExpectedOnDate, type AttendanceScheduleMode } from "@/lib/attendanceSchedule";
 
 type Student = {
@@ -37,6 +38,7 @@ type AttendanceLog = {
   id: string;
   student_id: string;
   status: string;
+  course_id: string | null;
 };
 
 type LeaveRecord = {
@@ -125,6 +127,7 @@ export default function DashboardTab() {
   const [orders, setOrders] = useState<DashboardOrder[]>([]);
   const [attendanceLogs, setAttendanceLogs] = useState<AttendanceLog[]>([]);
   const [leaveRecords, setLeaveRecords] = useState<LeaveRecord[]>([]);
+  const [examStudyCourseIds, setExamStudyCourseIds] = useState<Set<string>>(new Set());
   const [automationRuns, setAutomationRuns] = useState<AutomationRun[]>([]);
   const [adminTasks, setAdminTasks] = useState<AdminTask[]>([]);
   const [quickTaskOpen, setQuickTaskOpen] = useState(false);
@@ -142,7 +145,7 @@ export default function DashboardTab() {
     const taskRevisionAtFetch = taskRevision.current;
 
     try {
-      const [studentsRes, ordersRes, attendanceRes, leaveRecordsRes, automationRes, tasksRes, transportRes, transportCancelRes] = await Promise.all([
+      const [studentsRes, ordersRes, attendanceRes, leaveRecordsRes, automationRes, tasksRes, transportRes, transportCancelRes, studyRes] = await Promise.all([
         supabase
           .from("students")
           .select("id, name, grade, balance, student_phone, fixed_days_off, auto_order, enrollment_status, attendance_schedule_mode, attendance_schedule_days, student_parent_relations ( parents ( phone, line_user_id ) )")
@@ -154,7 +157,7 @@ export default function DashboardTab() {
           .eq("order_date", today),
         supabase
           .from("attendance_logs")
-          .select("id, student_id, status")
+          .select("id, student_id, status, course_id")
           .eq("date", today),
         supabase
           .from("leave_records")
@@ -179,6 +182,7 @@ export default function DashboardTab() {
           .from("transport_cancellations")
           .select("schedule_id")
           .eq("cancel_date", today),
+        supabase.from("courses").select("id").eq("course_category", "primary_exam_study").eq("start_date", today),
       ]);
 
       const fullStudentList = (studentsRes.data || []) as unknown as Student[];
@@ -193,14 +197,15 @@ export default function DashboardTab() {
         student: studentMap.get(order.student_id),
       })).filter((order) => order.student) as DashboardOrder[]);
       setAttendanceLogs(((attendanceRes.data || []) as AttendanceLog[]).filter((log) => studentMap.has(log.student_id)));
-      setLeaveRecords(((leaveRecordsRes.data || []) as LeaveRecord[]).filter((record) => studentMap.has(record.student_id)));
+      setLeaveRecords(((leaveRecordsRes.data || []) as LeaveRecord[]).filter((record) => studentMap.has(record.student_id) && isAllDayLeaveRecord(record)));
+      if (!studyRes.error) setExamStudyCourseIds(new Set((studyRes.data || []).map((course) => course.id)));
       setAutomationRuns((automationRes.data || []) as AutomationRun[]);
       // A refresh started before a quick add may not include the new task yet.
       if (!tasksRes.error && taskRevisionAtFetch === taskRevision.current && today === getToday()) {
         setAdminTasks((tasksRes.data || []) as AdminTask[]);
       }
       const todayLeaveStudentIds = new Set(((leaveRecordsRes.data || []) as LeaveRecord[])
-        .filter((record) => studentMap.has(record.student_id))
+        .filter((record) => studentMap.has(record.student_id) && isAllDayLeaveRecord(record))
         .map((record) => record.student_id));
       const cancelledTransportIds = transportCancelRes.error
         ? new Set<string>()
@@ -265,7 +270,7 @@ export default function DashboardTab() {
 
   const allLeaveStudentIds = useMemo(
     () => new Set([
-      ...attendanceLogs.filter((log) => log.status === "leave").map((log) => log.student_id),
+      ...attendanceLogs.filter((log) => log.status === "leave" && !log.course_id).map((log) => log.student_id),
       ...leaveRecords.map((record) => record.student_id),
     ]),
     [attendanceLogs, leaveRecords]
@@ -280,7 +285,7 @@ export default function DashboardTab() {
     const left = new Set(attendanceLogs
       .filter((log) => log.status === "left")
       .map((log) => log.student_id)).size;
-    const homeworkPending = attendanceLogs.filter((log) => log.status === "arrived").length;
+    const homeworkPending = attendanceLogs.filter((log) => log.status === "arrived" && !examStudyCourseIds.has(log.course_id || "")).length;
     const received = orders.filter((order) => order.received).length;
     const unreceived = orders.filter((order) => !order.received).length;
     const unchargedReceived = orders.filter((order) => order.received && !order.charged).length;
@@ -312,7 +317,7 @@ export default function DashboardTab() {
       primaryLeave,
       juniorLeave,
     };
-  }, [allLeaveStudentIds, attendanceLogs, orders, students]);
+  }, [allLeaveStudentIds, attendanceLogs, examStudyCourseIds, orders, students]);
 
   const statusDashboard = useMemo(() => {
     const active = allStudents.filter((student) => (student.enrollment_status || "active") === "active");
@@ -462,7 +467,7 @@ export default function DashboardTab() {
       tone: "green",
     },
     { label: "作業未完", value: stats.homeworkPending, note: "狀態仍為到班", tone: "rose" },
-    { label: "今日請假", value: stats.leave, note: `國小 ${stats.primaryLeave} · 國中 ${stats.juniorLeave}`, tone: "amber" },
+    { label: "今日全天請假", value: stats.leave, note: `國小 ${stats.primaryLeave} · 國中 ${stats.juniorLeave}`, tone: "amber" },
   ];
 
   const taskTypeLabel: Record<string, string> = {

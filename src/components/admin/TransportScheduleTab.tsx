@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import { getToday } from "@/lib/date";
+import { isAllDayLeaveRecord } from "@/lib/leaveScope";
 
 type Student = {
   id: string;
@@ -30,10 +31,6 @@ type TransportSchedule = {
   location: string | null;
   note: string | null;
   is_active: boolean;
-};
-
-type LeaveRecord = {
-  student_id: string;
 };
 
 type TransportCancellation = {
@@ -115,7 +112,7 @@ export default function TransportScheduleTab() {
 
   const fetchDailyContext = useCallback(async () => {
     const [leaveRes, cancelRes] = await Promise.all([
-      supabase.from("leave_records").select("student_id").eq("leave_date", listDate),
+      supabase.from("leave_records").select("student_id, metadata").eq("leave_date", listDate),
       supabase.from("transport_cancellations").select("schedule_id").eq("cancel_date", listDate),
     ]);
 
@@ -123,7 +120,7 @@ export default function TransportScheduleTab() {
       console.warn("交通車請假排除資料讀取失敗:", leaveRes.error.message);
       setDailyLeaveStudentIds(new Set());
     } else {
-      setDailyLeaveStudentIds(new Set(((leaveRes.data || []) as LeaveRecord[]).map((record) => record.student_id)));
+      setDailyLeaveStudentIds(new Set((leaveRes.data || []).filter(isAllDayLeaveRecord).map((record) => record.student_id)));
     }
 
     if (cancelRes.error) {

@@ -1,5 +1,6 @@
 import { getSupabaseAdmin } from "@/lib/supabaseAdmin";
 import { getToday } from "@/lib/date";
+import { isAllDayLeaveRecord } from "@/lib/leaveScope";
 import { gradeMatchesGroup, normalizeFormName, selectFormMealDates, type FormGradeGroup } from "@/lib/formMealDates";
 
 type Submission = {
@@ -54,7 +55,7 @@ export async function applyFormMealSubmission(responseId: string, selectedStuden
   const [overridesResult, leavesResult, ordersResult] = eligibleDates.length ? await Promise.all([
     db.from("meal_order_overrides").select("order_date, should_order")
       .eq("student_id", student.id).in("order_date", eligibleDates),
-    db.from("leave_records").select("leave_date, kept_order")
+    db.from("leave_records").select("leave_date, kept_order, metadata")
       .eq("student_id", student.id).in("leave_date", eligibleDates),
     db.from("orders").select("order_date, cancelled")
       .eq("student_id", student.id).in("order_date", eligibleDates),
@@ -66,7 +67,7 @@ export async function applyFormMealSubmission(responseId: string, selectedStuden
   }
 
   const stopped = new Set((overridesResult.data || []).filter((row) => !row.should_order).map((row) => row.order_date));
-  const absent = new Set((leavesResult.data || []).filter((row) => !row.kept_order).map((row) => row.leave_date));
+  const absent = new Set((leavesResult.data || []).filter((row) => isAllDayLeaveRecord(row) && !row.kept_order).map((row) => row.leave_date));
   const cancelled = new Set((ordersResult.data || []).filter((row) => row.cancelled).map((row) => row.order_date));
   const { appliedDates, skippedDates } = selectFormMealDates(dates, today, stopped, absent, cancelled);
 

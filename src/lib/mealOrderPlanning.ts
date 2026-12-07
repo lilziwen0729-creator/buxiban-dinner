@@ -1,5 +1,6 @@
 import { supabase } from "@/lib/supabase";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { isAllDayLeaveRecord } from "@/lib/leaveScope";
 
 type MealStudent = {
   id: string;
@@ -34,7 +35,7 @@ export async function getMealOrderCandidates(date: string, weekday: string, clie
   const [studentsResult, overridesResult, leavesResult] = await Promise.all([
     client.from("students").select("id, name, grade, fixed_days_off, auto_order, enrollment_status"),
     client.from("meal_order_overrides").select("student_id, should_order").eq("order_date", date),
-    client.from("leave_records").select("student_id, kept_order").eq("leave_date", date),
+    client.from("leave_records").select("student_id, kept_order, metadata").eq("leave_date", date),
   ]);
   if (studentsResult.error) throw studentsResult.error;
   if (overridesResult.error) throw overridesResult.error;
@@ -44,7 +45,7 @@ export async function getMealOrderCandidates(date: string, weekday: string, clie
   return {
     students,
     eligibleStudents: selectMealOrderStudents(
-      students, weekday, overridesResult.data || [], leavesResult.data || [],
+      students, weekday, overridesResult.data || [], (leavesResult.data || []).filter(isAllDayLeaveRecord),
     ),
   };
 }

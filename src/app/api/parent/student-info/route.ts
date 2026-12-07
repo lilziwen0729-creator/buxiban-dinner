@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabaseAdmin";
+import { isAllDayLeaveRecord, type TodayLeaveOptions } from "@/lib/leaveScope";
 import {
   buildScoreTrends, flattenScores, summarizeAttendance,
   type ParentCourse, type ParentStudentInfo,
@@ -42,14 +43,14 @@ export async function GET(req: Request) {
     if (relationError) throw relationError;
     if (!relation) return NextResponse.json({ error: "無權查看這位學生的資料" }, { status: 403 });
 
-    const [enrollmentsResult, attendanceResult, historyResult, leaveResult, scoresResult, trendResult] = await Promise.all([
+    const [enrollmentsResult, attendanceResult, historyResult, leaveResult, scoresResult, trendResult, todayLeaveResult] = await Promise.all([
       supabase.from("student_courses").select("course_id,start_date,created_at").eq("student_id", studentId),
-      supabase.from("attendance_logs").select("date,status,course_id")
+      supabase.from("attendance_logs").select("date,status,course_id,leave_scope")
         .eq("student_id", studentId).gte("date", bounds.start).lte("date", bounds.end).limit(1000),
       supabase.from("attendance_logs").select("date,course_id")
         .eq("student_id", studentId).not("course_id", "is", null)
         .order("date", { ascending: false }).limit(1000),
-      supabase.from("leave_records").select("leave_date,reason,cancelled_order")
+      supabase.from("leave_records").select("leave_date,reason,cancelled_order,metadata")
         .eq("student_id", studentId).gte("leave_date", bounds.start).lte("leave_date", bounds.end)
         .order("leave_date", { ascending: false }).limit(1000),
       supabase.from("exam_scores")
@@ -59,6 +60,7 @@ export async function GET(req: Request) {
       supabase.from("exam_scores")
         .select("course_id,exam_date,score_1,score_2,score_1_subject,score_2_subject,score_1_scope,score_2_scope")
         .eq("student_id", studentId).order("exam_date", { ascending: false }).limit(1000),
+      supabase.rpc("get_parent_leave_options", { p_student_id: studentId }),
     ]);
     let enrollmentRows = enrollmentsResult.data;
     let enrollmentError = enrollmentsResult.error;
@@ -126,18 +128,30 @@ export async function GET(req: Request) {
         startDate: visibleCourseDates.get(row.id) || null,
       }))
       .sort((a, b) => Number(b.current) - Number(a.current) || a.name.localeCompare(b.name, "zh-TW"));
-    const leaves = (leaveResult.data || []).map((row) => ({
+    const fullLeaves = (leaveResult.data || []).filter(isAllDayLeaveRecord);
+    const fullLeaveDates = new Set(fullLeaves.map((row) => row.leave_date));
+    const leaves = fullLeaves.map((row) => ({
+      key: `day:${row.leave_date}`,
       date: row.leave_date,
-      reason: row.reason,
+      reason: row.reason ? `全天請假 · ${row.reason}` : "全天請假",
       cancelledOrder: Boolean(row.cancelled_order),
     }));
+    const courseLeaves = new Set<string>();
+    for (const log of attendanceResult.data || []) {
+      if (!log.course_id || log.status !== "leave" || log.leave_scope === "all_day"
+        || (fullLeaveDates.has(log.date) && log.leave_scope !== "course")) continue;
+      const key = `${log.date}:${log.course_id}`;
+      if (courseLeaves.has(key)) continue;
+      courseLeaves.add(key);
+      leaves.push({ key, date: log.date, reason: `${courseNames.get(log.course_id) || "課程"} · 單堂請假`, cancelledOrder: false });
+    }
     const monthlyScores = flattenScores(scoresResult.data || [], courseNames);
     const recentScores = flattenScores(trendResult.data || [], courseNames);
     const info: ParentStudentInfo = {
       studentId,
       month,
       courses,
-      attendance: summarizeAttendance(attendanceResult.data || [], leaves.map((row) => row.date), courseNames),
+      attendance: summarizeAttendance(attendanceResult.data || [], [...fullLeaveDates], courseNames),
       contactBooks: (contactResult.data || [])
         .filter((row) => row.entry_date >= (visibleCourseDates.get(row.course_id) || "9999-12-31")
           && (enrollmentDates.has(row.course_id) || row.entry_date <= (historicalCourseEnds.get(row.course_id) || "0000-01-01")))
@@ -151,7 +165,8 @@ export async function GET(req: Request) {
         })),
       scores: monthlyScores,
       trends: buildScoreTrends(recentScores),
-      leaves,
+      leaves: leaves.sort((a, b) => b.date.localeCompare(a.date)),
+      todayLeaveOptions: todayLeaveResult.error ? null : todayLeaveResult.data as TodayLeaveOptions,
     };
 
     return NextResponse.json(info, { headers: { "Cache-Control": "private, no-store" } });

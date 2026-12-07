@@ -1,6 +1,6 @@
 "use client";
 
-import { isCourseActive } from "@/lib/courseActivity";
+import { isAllDayLeaveRecord } from "@/lib/leaveScope";
 
 import { useEffect, useMemo, useState } from "react";
 import { supabase } from "@/lib/supabase";
@@ -123,7 +123,7 @@ export default function LeaveRecordsTab() {
       setRecords([]);
     } else {
       setLoadError(null);
-      setRecords((data || []) as LeaveRecord[]);
+      setRecords(((data || []) as LeaveRecord[]).filter(isAllDayLeaveRecord));
     }
 
     setLoading(false);
@@ -210,62 +210,16 @@ export default function LeaveRecordsTab() {
     setEditReason(record.reason || "");
   };
 
-  const getCourseIdsForDate = async (studentId: string, leaveDate: string) => {
-    const day = new Date(`${leaveDate}T12:00:00+08:00`).getDay();
-    const weekday = day === 0 ? 7 : day;
-    const [relationsRes, coursesRes] = await Promise.all([
-      supabase.from("student_courses").select("course_id, start_date").eq("student_id", studentId),
-      supabase.from("courses").select("*"),
-    ]);
-    if (relationsRes.error) throw relationsRes.error;
-    if (coursesRes.error) throw coursesRes.error;
-    const courses = new Map((coursesRes.data || []).map((course: any) => [course.id, course]));
-    return Array.from(new Set((relationsRes.data || []).filter((relation: any) => {
-      const course: any = courses.get(relation.course_id);
-      if (!course || !isCourseActive(course) || course.day_of_week !== weekday || course.attendance_section === "hidden") return false;
-      if (relation.start_date && relation.start_date > leaveDate) return false;
-      if (course.start_date && course.start_date > leaveDate) return false;
-      return true;
-    }).map((relation: any) => relation.course_id))) as string[];
-  };
-
   const savePreLeaveEdit = async () => {
     if (!editingRecord || saving) return;
     if (!editLeaveDate || editLeaveDate < getToday()) return alert("預先請假日期不能早於今天。");
+    if (editLeaveDate !== editingRecord.leave_date && !confirm("變更請假日期會重新處理新日期的餐務。原日期已取消的訂餐不會自動恢復，確定變更？")) return;
     setSaving(true);
     try {
-      if (editLeaveDate !== editingRecord.leave_date) {
-        const { data: duplicate, error } = await supabase.from("leave_records").select("id")
-          .eq("student_id", editingRecord.student_id).eq("leave_date", editLeaveDate).neq("id", editingRecord.id).maybeSingle();
-        if (error) throw error;
-        if (duplicate) throw new Error("這位學生在新日期已經有請假紀錄。");
-      }
-      const courseIds = await getCourseIdsForDate(editingRecord.student_id, editLeaveDate);
-      const metadata = { ...(editingRecord.metadata || {}), source: "admin_pre_leave", course_ids: courseIds };
-      const { error: recordError } = await supabase.from("leave_records")
-        .update({ leave_date: editLeaveDate, reason: editReason.trim() || "預先請假", metadata }).eq("id", editingRecord.id);
-      if (recordError) throw recordError;
-      const { error: deleteError } = await supabase.from("attendance_logs").delete()
-        .eq("student_id", editingRecord.student_id).eq("date", editingRecord.leave_date).eq("status", "leave");
-      if (deleteError) throw deleteError;
-      const targets = courseIds.length > 0 ? courseIds : [null];
-      const { data: existingLogs, error: existingError } = await supabase.from("attendance_logs")
-        .select("id, course_id").eq("student_id", editingRecord.student_id).eq("date", editLeaveDate);
-      if (existingError) throw existingError;
-      const updateIds = (existingLogs || [])
-        .filter((log: any) => targets.some((courseId) => (log.course_id || null) === courseId))
-        .map((log: any) => log.id);
-      if (updateIds.length > 0) {
-        const { error } = await supabase.from("attendance_logs")
-          .update({ status: "leave", arrival_time: null, homework_time: null, leave_time: null }).in("id", updateIds);
-        if (error) throw error;
-      }
-      const existingCourseIds = new Set((existingLogs || []).map((log: any) => log.course_id || null));
-      const missingTargets = targets.filter((courseId) => !existingCourseIds.has(courseId));
-      const { error: insertError } = missingTargets.length > 0 ? await supabase.from("attendance_logs").insert(missingTargets.map((courseId) => ({
-        student_id: editingRecord.student_id, date: editLeaveDate, course_id: courseId, status: "leave",
-      }))) : { error: null };
-      if (insertError) throw insertError;
+      const { error } = await supabase.rpc("reschedule_staff_pre_leave", {
+        p_record_id: editingRecord.id, p_date: editLeaveDate, p_reason: editReason.trim() || "預先請假",
+      });
+      if (error) throw error;
       setEditingRecord(null);
       await fetchRecords();
     } catch (error: any) {
@@ -276,17 +230,10 @@ export default function LeaveRecordsTab() {
   };
 
   const cancelPreLeave = async (record: LeaveRecord) => {
-    if (!confirm(`確定取消 ${record.student_name || "此學生"} ${record.leave_date} 的預先請假？`)) return;
-    try {
-      const { error: logError } = await supabase.from("attendance_logs").delete()
-        .eq("student_id", record.student_id).eq("date", record.leave_date).eq("status", "leave");
-      if (logError) throw logError;
-      const { error: recordError } = await supabase.from("leave_records").delete().eq("id", record.id);
-      if (recordError) throw recordError;
-      await fetchRecords();
-    } catch (error: any) {
-      alert(`取消預先請假失敗：${error?.message || "請稍後再試"}`);
-    }
+    if (!confirm(`確定取消 ${record.student_name || "此學生"} ${record.leave_date} 的全天請假？已取消的訂餐不會自動恢復。`)) return;
+    const { error } = await supabase.rpc("clear_staff_attendance_leave", { p_student_id: record.student_id, p_date: record.leave_date });
+    if (error) return alert(`取消預先請假失敗：${error.message}`);
+    await fetchRecords();
   };
 
   return (
@@ -295,7 +242,7 @@ export default function LeaveRecordsTab() {
         <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
           <div>
             <p className="text-sm font-bold text-amber-200">Leave Records</p>
-            <h2 className="mt-1 text-3xl font-black tracking-tight">請假紀錄</h2>
+            <h2 className="mt-1 text-3xl font-black tracking-tight">全天請假紀錄</h2>
             <p className="mt-2 text-sm font-bold text-slate-300">追蹤請假來源、取消餐與退款狀態</p>
           </div>
           <button onClick={fetchRecords} className="rounded-2xl bg-white/10 px-5 py-3 text-sm font-black text-white transition hover:bg-white/15">

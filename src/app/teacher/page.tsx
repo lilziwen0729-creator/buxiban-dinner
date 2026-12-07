@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import AttendanceTab from "@/components/admin/AttendanceTab";
 import { getToday } from "@/lib/date";
+import { isAllDayLeaveRecord } from "@/lib/leaveScope";
 import { supabase } from "@/lib/supabase";
 import {
   formatTeacherGrade,
@@ -62,21 +63,23 @@ export default function TeacherPage() {
 
   const fetchAttendanceStats = useCallback(async () => {
     const today = getToday();
-    const { count } = await supabase
-      .from("students")
-      .select("*", { count: "exact", head: true })
-      .or("enrollment_status.eq.active,enrollment_status.is.null");
-    const { data: attendanceData } = await supabase
-      .from("attendance_logs")
-      .select("status")
-      .eq("date", today);
+    const [{ count }, { data: attendanceData }, { data: dayLeaves }, { data: examStudy }] = await Promise.all([
+      supabase.from("students").select("*", { count: "exact", head: true }).or("enrollment_status.eq.active,enrollment_status.is.null"),
+      supabase.from("attendance_logs").select("student_id, status, course_id").eq("date", today),
+      supabase.from("leave_records").select("student_id, metadata").eq("leave_date", today),
+      supabase.from("courses").select("id").eq("course_category", "primary_exam_study").eq("start_date", today),
+    ]);
 
     const signedInStatuses = ["arrived", "homework_done", "left"];
+    const examIds = new Set((examStudy || []).map((course) => course.id));
     setAttendanceStats({
       total: count || 0,
-      arrived: attendanceData?.filter((item) => signedInStatuses.includes(item.status)).length || 0,
-      leave: attendanceData?.filter((item) => item.status === "leave").length || 0,
-      hwIncomplete: attendanceData?.filter((item) => item.status === "arrived").length || 0,
+      arrived: new Set(attendanceData?.filter((item) => signedInStatuses.includes(item.status)).map((item) => item.student_id)).size,
+      leave: new Set([
+        ...(dayLeaves || []).filter(isAllDayLeaveRecord).map((item) => item.student_id),
+        ...(attendanceData || []).filter((item) => item.status === "leave" && !item.course_id).map((item) => item.student_id),
+      ]).size,
+      hwIncomplete: attendanceData?.filter((item) => item.status === "arrived" && !examIds.has(item.course_id)).length || 0,
     });
   }, []);
 
@@ -208,7 +211,7 @@ export default function TeacherPage() {
                 <p className="mt-1 text-xl font-black">{totalMealReceived}<span className="text-xs text-slate-400">/{totalMealOrders}</span></p>
               </div>
               <div className="rounded-2xl bg-white/10 p-3 text-center">
-                <p className="text-[11px] font-bold text-slate-300">{tx("今日請假", "Absent")}</p>
+                <p className="text-[11px] font-bold text-slate-300">{tx("全天請假", "All-day Leave")}</p>
                 <p className="mt-1 text-xl font-black">{attendanceStats.leave}</p>
               </div>
             </div>

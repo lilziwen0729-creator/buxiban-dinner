@@ -11,6 +11,8 @@ import {
   courseCategoryOptions,
   getCourseAttendanceSection,
   getCourseCategoryLabel,
+  isCourseScheduledOnDate,
+  isExamStudyCourse,
   resolveCourseCategory,
   type CourseCategory,
 } from "@/lib/courseCategory";
@@ -104,7 +106,7 @@ export default function CourseScheduleTab() {
     fetchData();
   }, []);
 
-  const fetchData = async () => {
+  const fetchData = async (preferredCourseId = selectedCourseId) => {
     setLoading(true);
     const [courseRes, studentRes, relationList] = await Promise.all([
       supabase.from("courses").select("*").order("day_of_week").order("start_time").order("name"),
@@ -122,8 +124,8 @@ export default function CourseScheduleTab() {
     }));
     setStudentCourses(relationList);
 
-    const nextSelected = courseList.some((course) => course.id === selectedCourseId)
-      ? selectedCourseId
+    const nextSelected = courseList.some((course) => course.id === preferredCourseId)
+      ? preferredCourseId
       : courseList.find(isCourseActive)?.id || "";
     setSelectedCourseId(nextSelected);
     setSelectedStudentIds(relationList.filter((item) => item.course_id === nextSelected).map((item) => item.student_id));
@@ -185,7 +187,8 @@ export default function CourseScheduleTab() {
       || isCourseSeriesActive(series.courses) === (statusFilter === "active"));
 
     return [
-      { key: "primary_tutoring", label: "國小課輔", series: seriesList.filter((item) => getAttendanceSection(item.representative) !== "hidden" && resolveCourseCategory(item.representative) === "primary_tutoring") },
+      { key: "primary_tutoring", label: "國小全科安親", series: seriesList.filter((item) => getAttendanceSection(item.representative) !== "hidden" && resolveCourseCategory(item.representative) === "primary_tutoring") },
+      { key: "primary_exam_study", label: "國小段考留班", series: seriesList.filter((item) => getAttendanceSection(item.representative) !== "hidden" && isExamStudyCourse(item.representative)) },
       { key: "primary_math", label: "國小數學素養班", series: seriesList.filter((item) => getAttendanceSection(item.representative) !== "hidden" && resolveCourseCategory(item.representative) === "primary_math") },
       { key: "primary_english", label: "國小美語班", series: seriesList.filter((item) => getAttendanceSection(item.representative) !== "hidden" && resolveCourseCategory(item.representative) === "primary_english") },
       { key: "primary_talent", label: "國小才藝班", series: seriesList.filter((item) => getAttendanceSection(item.representative) !== "hidden" && resolveCourseCategory(item.representative) === "primary_talent") },
@@ -193,6 +196,9 @@ export default function CourseScheduleTab() {
       { key: "hidden", label: "不顯示點名", hint: "保留資料但不進點名選單", series: seriesList.filter((item) => getAttendanceSection(item.representative) === "hidden") },
     ].filter((group) => group.series.length > 0);
   }, [courseSeries, statusFilter]);
+
+  const examStudy = formData.course_category === "primary_exam_study";
+  const editingExamStudy = editingCourseId && courses.some((course) => course.id === editingCourseId && isExamStudyCourse(course));
 
   const studentsInSelectedCourse = students.filter((student) => selectedStudentIds.includes(student.id));
   const visibleStudents = students.filter((student) => {
@@ -203,6 +209,15 @@ export default function CourseScheduleTab() {
   });
   const visibleStudentIds = visibleStudents.map((student) => student.id);
   const allVisibleSelected = visibleStudentIds.length > 0 && visibleStudentIds.every((id) => selectedStudentIds.includes(id));
+  const selectedStudyDate = selectedCourse && isExamStudyCourse(selectedCourse) ? selectedCourse.start_date : null;
+  const tutoringCourses = selectedStudyDate ? courses.filter((course) => isCourseActive(course)
+    && course.grade === selectedCourseGrade && resolveCourseCategory(course) === "primary_tutoring"
+    && getAttendanceSection(course) !== "hidden" && (!course.start_date || course.start_date <= selectedStudyDate)) : [];
+  const tutoringOnStudyDate = selectedStudyDate ? tutoringCourses.filter((course) => isCourseScheduledOnDate(course, selectedStudyDate)) : [];
+  const tutoringIds = new Set((tutoringOnStudyDate.length ? tutoringOnStudyDate : tutoringCourses).map((course) => course.id));
+  const tutoringRoster = new Set(studentCourses.filter((item) => tutoringIds.has(item.course_id)
+    && (!item.start_date || !selectedStudyDate || item.start_date <= selectedStudyDate)).map((item) => item.student_id));
+  const studyRosterToAdd = students.filter((student) => tutoringRoster.has(student.id)).map((student) => student.id);
 
   const selectVisibleStudents = () => {
     if (visibleStudentIds.length === 0) return;
@@ -245,7 +260,11 @@ export default function CourseScheduleTab() {
 
   const saveCourse = async () => {
     if (!formData.name.trim()) return alert("請輸入課程名稱。");
-    if (selectedWeekdays.length === 0) return alert("請至少選擇一個上課星期。");
+    if (!examStudy && selectedWeekdays.length === 0) return alert("請至少選擇一個上課星期。");
+    if (examStudy && (!formData.start_date || !formData.start_time || !formData.end_time || formData.start_time >= formData.end_time)) {
+      return alert("請設定留班日期及正確的開始、結束時間。");
+    }
+    if (editingCourseId && Boolean(editingExamStudy) !== examStudy) return alert("請另建留班課程，以保留原課程紀錄。");
     if (saving || statusSaving) return;
 
     setSaving(true);
@@ -260,7 +279,23 @@ export default function CourseScheduleTab() {
     };
 
     try {
-      if (editingCourseId) {
+      if (examStudy) {
+        const payload = { ...basePayload, day_of_week: new Date(`${basePayload.start_date}T00:00:00Z`).getUTCDay() || 7 };
+        if (editingCourseId && courses.find((course) => course.id === editingCourseId)?.start_date !== payload.start_date) {
+          const { count, error } = await supabase.from("attendance_logs").select("id", { count: "exact", head: true }).eq("course_id", editingCourseId);
+          if (error) throw error;
+          if (count) throw new Error("這場留班已有點名或請假紀錄，不能變更日期。");
+        }
+        const query = editingCourseId
+          ? supabase.from("courses").update(payload).eq("id", editingCourseId)
+          : supabase.from("courses").insert(payload);
+        const { data, error } = await query.select("id").single();
+        if (error) throw error;
+        await logOperation({ action: editingCourseId ? "course_update" : "course_create", targetType: "course", targetId: data.id, targetName: payload.name, metadata: payload });
+        resetForm();
+        await fetchData(data.id);
+        return;
+      } else if (editingCourseId) {
         const targetIds = editingCourseIds.length > 0 ? editingCourseIds : [editingCourseId];
         const existingCourses = courses.filter((course) => targetIds.includes(course.id));
         const courseByDay = new Map(existingCourses.map((course) => [Number(course.day_of_week), course]));
@@ -690,7 +725,7 @@ export default function CourseScheduleTab() {
         <div className="border-b border-slate-100 bg-slate-50/70 p-4 sm:p-6">
           <p className="text-xs font-black uppercase tracking-widest text-amber-500">Course Schedule</p>
           <h2 className="mt-1 text-2xl font-black text-slate-950">課程排課</h2>
-          <p className="mt-1 text-sm font-bold text-slate-500">新增課輔、數學素養、美語、才藝或國中單科課程，設定星期、上課時間與學生名冊。</p>
+          <p className="mt-1 text-sm font-bold text-slate-500">設定全科安親、段考留班與其他課程的日期、時間及學生名冊。</p>
         </div>
 
         <div className="grid gap-4 p-4 sm:p-6 xl:grid-cols-[1.15fr_0.85fr]">
@@ -704,14 +739,15 @@ export default function CourseScheduleTab() {
               <span className="text-xs font-black text-slate-400">課程類型</span>
               <select value={formData.course_category} onChange={(event) => setFormData({
                 ...formData, course_category: event.target.value as CourseCategory,
+                grade: event.target.value === "primary_exam_study" && !/^(小|大班)/.test(formData.grade) ? "小一" : formData.grade,
               })} className="app-input px-4 py-3 font-black">
-                {courseCategoryOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                {courseCategoryOptions.map((option) => <option key={option.value} value={option.value} disabled={Boolean(editingCourseId) && (option.value === "primary_exam_study") !== Boolean(editingExamStudy)}>{option.label}</option>)}
               </select>
             </label>
             <label className="space-y-2">
               <span className="text-xs font-black text-slate-400">年級</span>
               <select value={formData.grade} onChange={(event) => setFormData({ ...formData, grade: event.target.value })} className="app-input px-4 py-3 font-black">
-                {gradeOrder.map((grade) => <option key={grade} value={grade}>{grade}</option>)}
+                {gradeOrder.filter((grade) => !examStudy || /^(小|大班)/.test(grade)).map((grade) => <option key={grade} value={grade}>{grade}</option>)}
               </select>
             </label>
             <label className="space-y-2">
@@ -727,7 +763,7 @@ export default function CourseScheduleTab() {
                 {attendanceSectionOptions.find((option) => option.value === formData.attendance_section)?.hint}
               </span>
             </label>
-            <div className="space-y-2 sm:col-span-2">
+            {!examStudy && <div className="space-y-2 sm:col-span-2">
               <span className="text-xs font-black text-slate-400">上課星期</span>
               <div className="grid grid-cols-4 gap-2 sm:grid-cols-7">
                 {weekdays.map((day) => {
@@ -759,12 +795,12 @@ export default function CourseScheduleTab() {
                   會同步更新這組課程的上課日與學生名冊。
                 </p>
               )}
-            </div>
+            </div>}
           </div>
 
           <div className="grid gap-3 sm:grid-cols-3">
             <label className="space-y-2">
-              <span className="text-xs font-black text-slate-400">課程起始日</span>
+              <span className="text-xs font-black text-slate-400">{examStudy ? "留班日期" : "課程起始日"}</span>
               <input type="date" value={formData.start_date} onChange={(event) => setFormData({ ...formData, start_date: event.target.value })} className="app-input px-4 py-3 font-black" />
             </label>
             <label className="space-y-2">
@@ -779,7 +815,7 @@ export default function CourseScheduleTab() {
 
           <div className="flex gap-2 xl:self-end">
             <button onClick={saveCourse} disabled={saving || !!statusSaving} className="app-button flex-1 bg-amber-500 px-5 text-white shadow-lg shadow-amber-100 hover:bg-amber-600">
-              {saving ? "儲存中..." : editingCourseId ? `儲存修改 (${selectedWeekdays.length})` : `新增課程 (${selectedWeekdays.length})`}
+              {saving ? "儲存中..." : examStudy ? (editingCourseId ? "儲存留班" : "新增留班") : editingCourseId ? `儲存修改 (${selectedWeekdays.length})` : `新增課程 (${selectedWeekdays.length})`}
             </button>
             {editingCourseId && (
               <button onClick={resetForm} className="app-button app-button-secondary px-5">
@@ -871,7 +907,7 @@ export default function CourseScheduleTab() {
                           >
                             <p className={`break-words text-lg font-black ${isActive ? "text-slate-950" : "text-slate-500"}`}>{course.name}</p>
                             <p className="mt-1 text-sm font-bold text-slate-500">
-                              {course.grade || "未分級"} · {weekday}
+                              {course.grade || "未分級"} · {isExamStudyCourse(course) ? course.start_date : weekday}
                               {course.start_time && ` · ${normalizeTime(course.start_time)}${course.end_time ? `-${normalizeTime(course.end_time)}` : ""}`}
                             </p>
                             <div className="mt-2 flex flex-wrap gap-2">
@@ -940,6 +976,11 @@ export default function CourseScheduleTab() {
                 </button>
               </div>
             </div>
+            {selectedStudyDate && <button type="button" disabled={!studyRosterToAdd.some((id) => !selectedStudentIds.includes(id))}
+              onClick={() => setSelectedStudentIds((current) => [...new Set([...current, ...studyRosterToAdd])])}
+              className="app-button mt-3 bg-violet-50 px-3 text-violet-700 hover:bg-violet-100">
+              帶入{selectedCourseGrade}全科安親名單 ({studyRosterToAdd.length})
+            </button>}
             <div className="mt-4 grid grid-cols-2 gap-2 lg:grid-cols-[180px_minmax(180px,1fr)_auto_auto_auto]">
               <select
                 value={studentGradeFilter}

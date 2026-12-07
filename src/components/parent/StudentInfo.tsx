@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { getToday } from "@/lib/date";
 import { groupParentCourses, type ParentStudentInfo, type ScoreTrend } from "@/lib/parentStudentInfo";
+import { courseLeaveScopes, leaveScopeLabels, type ParentLeaveScope } from "@/lib/leaveScope";
 
 type View = "overview" | "attendance" | "learning";
 type LearningView = "courses" | "contact" | "scores";
@@ -18,10 +19,11 @@ type Props = {
   onRetry: () => void;
 };
 
-const attendanceLabels = { present: "已到班", leave: "請假", pending: "未到" };
+const attendanceLabels = { present: "已到班", leave: "全天請假", partial_leave: "課程請假", pending: "未到" };
 const attendanceTones = {
   present: "bg-emerald-50 text-emerald-700",
   leave: "bg-amber-50 text-amber-700",
+  partial_leave: "bg-blue-50 text-blue-700",
   pending: "bg-slate-100 text-slate-600",
 };
 const weekdays = ["週日", "週一", "週二", "週三", "週四", "週五", "週六", "週日"];
@@ -59,6 +61,7 @@ export default function StudentInfo({ view, info, loading, error, month, onMonth
   const currentCourses = courses.filter((course) => course.current);
   const present = info.attendance.filter((day) => day.status === "present").length;
   const leave = info.attendance.filter((day) => day.status === "leave").length;
+  const partialLeave = info.attendance.filter((day) => day.status === "partial_leave").length;
   const pending = info.attendance.filter((day) => day.status === "pending").length;
 
   if (view === "overview") return (
@@ -68,9 +71,10 @@ export default function StudentInfo({ view, info, loading, error, month, onMonth
           <h2 className="text-lg font-black text-slate-950">出缺席</h2>
           <MonthPicker month={month} onChange={onMonthChange} />
         </div>
-        <div className="mt-4 grid grid-cols-3 gap-2 border-y border-slate-100 py-4 text-center">
+        <div className="mt-4 grid grid-cols-2 gap-2 border-y border-slate-100 py-4 text-center sm:grid-cols-4">
           <div><p className="text-xs font-bold text-slate-500">已到班</p><p className="mt-1 text-2xl font-black text-emerald-700">{present}</p></div>
-          <div><p className="text-xs font-bold text-slate-500">請假</p><p className="mt-1 text-2xl font-black text-amber-700">{leave}</p></div>
+          <div><p className="text-xs font-bold text-slate-500">全天請假</p><p className="mt-1 text-2xl font-black text-amber-700">{leave}</p></div>
+          <div><p className="text-xs font-bold text-slate-500">課程請假</p><p className="mt-1 text-2xl font-black text-blue-700">{partialLeave}</p></div>
           <div><p className="text-xs font-bold text-slate-500">未到</p><p className="mt-1 text-2xl font-black text-slate-700">{pending}</p></div>
         </div>
         <button onClick={() => onNavigate("attendance")} className="mt-3 text-sm font-black text-blue-700">查看出缺席紀錄 →</button>
@@ -121,8 +125,8 @@ export default function StudentInfo({ view, info, loading, error, month, onMonth
         <div><h2 className="text-xl font-black text-slate-950">出缺席紀錄</h2><p className="mt-1 text-xs font-bold text-slate-500">依日期統計，同一天多門課只計一次</p></div>
         <MonthPicker month={month} onChange={onMonthChange} />
       </div>
-      <div className="mt-4 flex gap-4 border-y border-slate-100 py-3 text-sm font-black">
-        <span className="text-emerald-700">到班 {present}</span><span className="text-amber-700">請假 {leave}</span><span className="text-slate-600">未到 {pending}</span>
+      <div className="mt-4 flex flex-wrap gap-3 border-y border-slate-100 py-3 text-sm font-black">
+        <span className="text-emerald-700">到班 {present}</span><span className="text-amber-700">全天請假 {leave}</span><span className="text-blue-700">課程請假 {partialLeave}</span><span className="text-slate-600">未到 {pending}</span>
       </div>
       {info.attendance.length ? <div className="divide-y divide-slate-100">
         {info.attendance.map((day) => <div key={day.date} className="flex items-start justify-between gap-3 py-4">
@@ -179,30 +183,62 @@ export default function StudentInfo({ view, info, loading, error, month, onMonth
   );
 }
 
-export function ParentLeavePanel({ name, todayLeave, info, month, onMonthChange, onLeave, loading, error, onRetry }: {
+export function ParentLeavePanel({ name, todayLeave, hasMeal, isLocked, saving, info, month, onMonthChange, onLeave, loading, error, onRetry }: {
   name: string;
   todayLeave: boolean;
+  hasMeal: boolean;
+  isLocked: boolean;
+  saving: boolean;
   info: ParentStudentInfo | null;
   month: string;
   onMonthChange: (month: string) => void;
-  onLeave: () => void;
+  onLeave: (scope: ParentLeaveScope) => void;
   loading: boolean;
   error: string;
   onRetry: () => void;
 }) {
+  const [selectedScope, setSelectedScope] = useState<ParentLeaveScope>("all_day");
+  const today = info?.todayLeaveOptions?.date === getToday() ? info.todayLeaveOptions : null;
+  const allDay = todayLeave || Boolean(today?.allDay);
+  const stoppedMeal = !hasMeal && (allDay || today?.mealStopped);
+  const courseOptions = courseLeaveScopes.flatMap((scope) => {
+    const courses = today?.courses.filter((course) => course.category === scope) || [];
+    if (!courses.length) return [];
+    const absent = allDay || courses.every((course) => course.absent || course.attended) && courses.some((course) => course.absent);
+    return [{ scope, detail: courses.map((course) => course.name).join("、"), disabled: allDay || courses.every((course) => course.absent || course.attended), status: absent ? "已請假" : courses.every((course) => course.attended) ? "已到班" : "" }];
+  });
+  const options: { scope: ParentLeaveScope; detail: string; disabled: boolean; status: string }[] = [
+    { scope: "all_day", detail: isLocked ? "所有課程請假，保留訂餐" : "所有課程請假，取消未領取的訂餐", disabled: allDay, status: allDay ? "已請假" : "" },
+    ...courseOptions,
+    { scope: "meal_only", detail: "課程點名不變", disabled: isLocked || Boolean(stoppedMeal), status: stoppedMeal ? "已停訂" : isLocked ? "已截止" : "" },
+  ];
+  const validSelection = options.find((option) => option.scope === selectedScope && !option.disabled);
   return <section className="app-card p-5">
     <h2 className="text-xl font-black text-slate-950">請假</h2>
     <p className="mt-2 text-sm font-bold text-slate-500">{name} · 今日請假</p>
-    <p className="mt-4 border-l-4 border-amber-400 bg-amber-50 px-4 py-3 text-sm font-bold text-amber-900">全天都可登記請假；13:00 前請假會同步取消今日訂餐，13:00 起保留已訂的餐。</p>
-    <button onClick={onLeave} disabled={todayLeave || loading} className="mt-5 w-full rounded-md bg-amber-500 px-4 py-3 font-black text-white disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500">
-      {todayLeave ? "今日已請假" : "登記今日請假"}
-    </button>
+    {today ? <form onSubmit={(event) => { event.preventDefault(); if (validSelection && !saving) onLeave(validSelection.scope); }} className="mt-4">
+      <fieldset disabled={saving} className="divide-y divide-slate-100 border-y border-slate-100">
+        <legend className="pb-2 text-sm font-bold text-slate-600">請假與停餐類型</legend>
+        {options.map(({ scope, detail, disabled, status }) => <label key={scope} className={`flex items-center gap-3 py-3 ${disabled ? "text-slate-500" : "cursor-pointer text-slate-900"}`}>
+          <input type="radio" name="leave-scope" value={scope} checked={Boolean(validSelection && selectedScope === scope)}
+            onChange={() => setSelectedScope(scope)} disabled={disabled} className="h-5 w-5 shrink-0 accent-rose-600" />
+          <span className="min-w-0 flex-1"><span className="block font-black">{leaveScopeLabels[scope]}</span><span className="block break-words text-xs text-slate-500">{detail}</span></span>
+          {status && <span className="shrink-0 text-xs font-bold text-slate-500">{status}</span>}
+        </label>)}
+      </fieldset>
+      <p className="mt-3 text-xs font-bold text-slate-500">停餐截止 13:00。單堂請假不影響其他課程與訂餐。</p>
+      <button type="submit" disabled={!validSelection || saving} className="mt-4 w-full rounded-lg bg-rose-600 px-4 py-3 font-black text-white hover:bg-rose-700 disabled:bg-slate-200 disabled:text-slate-500">
+        {saving ? "登記中…" : "確認登記"}
+      </button>
+    </form> : <div className="mt-4 text-sm font-bold text-slate-500">
+      {loading ? "今日課程讀取中…" : <><p>目前無法取得今日請假選項。</p><button type="button" onClick={onRetry} className="mt-2 text-blue-700">重新載入</button></>}
+    </div>}
     <div className="mt-8 flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
       <h3 className="font-black text-slate-950">請假紀錄</h3>
       <MonthPicker month={month} onChange={onMonthChange} />
     </div>
     {error ? <div className="py-6"><p role="alert" className="text-sm font-bold text-rose-600">{error}</p><button onClick={onRetry} className="mt-3 rounded-md bg-rose-500 px-4 py-2 text-sm font-black text-white">重新載入</button></div> : info?.leaves.length ? <div className="divide-y divide-slate-100">
-      {info.leaves.map((leave) => <div key={leave.date} className="py-4">
+      {info.leaves.map((leave) => <div key={leave.key} className="py-4">
         <p className="font-black text-slate-800">{leave.date}</p>
         <p className="mt-1 text-xs font-bold text-slate-500">{leave.reason || "已登記請假"}{leave.cancelledOrder ? " · 已同步取消訂餐" : ""}</p>
       </div>)}

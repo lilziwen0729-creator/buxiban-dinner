@@ -1,5 +1,6 @@
 export const courseCategoryOptions = [
-  { value: "primary_tutoring", label: "國小課輔" },
+  { value: "primary_tutoring", label: "國小全科安親" },
+  { value: "primary_exam_study", label: "國小段考留班" },
   { value: "primary_math", label: "國小數學素養班" },
   { value: "primary_english", label: "國小美語班" },
   { value: "primary_talent", label: "國小才藝班" },
@@ -31,6 +32,21 @@ export function resolveCourseCategory(course: CourseLike): CourseCategory {
 export function getCourseCategoryLabel(course: CourseLike) {
   const category = resolveCourseCategory(course);
   return courseCategoryOptions.find((option) => option.value === category)?.label || "國小課輔";
+}
+
+type ScheduledCourse = CourseLike & {
+  start_date?: string | null;
+  day_of_week?: number | null;
+};
+
+export function isExamStudyCourse(course: CourseLike) {
+  return resolveCourseCategory(course) === "primary_exam_study";
+}
+
+export function isCourseScheduledOnDate(course: ScheduledCourse, date: string) {
+  if (isExamStudyCourse(course)) return course.start_date === date;
+  const weekday = new Date(`${date}T00:00:00Z`).getUTCDay();
+  return Number.isInteger(weekday) && (weekday || 7) === Number(course.day_of_week) && (!course.start_date || course.start_date <= date);
 }
 
 export function getCourseAttendanceSection(course: CourseLike) {
