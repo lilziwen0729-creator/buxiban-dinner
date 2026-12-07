@@ -1,6 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Plus } from "lucide-react";
+import QuickAdminTaskForm, { type QuickAdminTaskDraft } from "@/components/admin/QuickAdminTaskForm";
 import { getToday } from "@/lib/date";
 import { downloadTaskCalendar } from "@/lib/calendar";
 import { logOperation } from "@/lib/operationLog";
@@ -59,6 +61,7 @@ type AutomationRun = {
 
 type AdminTask = {
   id: string;
+  task_date: string;
   task_time: string;
   task_type: string;
   title: string;
@@ -113,6 +116,8 @@ const divisionLabel: Record<"primary" | "junior", string> = {
 };
 const formatCurrency = (value: number) =>
   `$${Math.round(value).toLocaleString("zh-TW")}`;
+const adminTaskFields = "id, task_date, task_time, task_type, title, note, student_id, student_name, grade, status";
+const taskPreviewLimit = 8;
 
 export default function DashboardTab() {
   const [allStudents, setAllStudents] = useState<Student[]>([]);
@@ -122,6 +127,11 @@ export default function DashboardTab() {
   const [leaveRecords, setLeaveRecords] = useState<LeaveRecord[]>([]);
   const [automationRuns, setAutomationRuns] = useState<AutomationRun[]>([]);
   const [adminTasks, setAdminTasks] = useState<AdminTask[]>([]);
+  const [quickTaskOpen, setQuickTaskOpen] = useState(false);
+  const [quickTaskNotice, setQuickTaskNotice] = useState("");
+  const [showAllTasks, setShowAllTasks] = useState(false);
+  const quickTaskButton = useRef<HTMLButtonElement>(null);
+  const taskRevision = useRef(0);
   const [transportSchedules, setTransportSchedules] = useState<TransportSchedule[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -129,6 +139,7 @@ export default function DashboardTab() {
     setLoading(true);
     const today = getToday();
     const todayWeekday = new Date(`${today}T00:00:00+08:00`).getDay();
+    const taskRevisionAtFetch = taskRevision.current;
 
     try {
       const [studentsRes, ordersRes, attendanceRes, leaveRecordsRes, automationRes, tasksRes, transportRes, transportCancelRes] = await Promise.all([
@@ -156,7 +167,7 @@ export default function DashboardTab() {
           .order("created_at", { ascending: false }),
         supabase
           .from("admin_tasks")
-          .select("id, task_time, task_type, title, note, student_id, student_name, grade, status")
+          .select(adminTaskFields)
           .eq("task_date", today)
           .order("task_time", { ascending: true }),
         supabase
@@ -184,7 +195,10 @@ export default function DashboardTab() {
       setAttendanceLogs(((attendanceRes.data || []) as AttendanceLog[]).filter((log) => studentMap.has(log.student_id)));
       setLeaveRecords(((leaveRecordsRes.data || []) as LeaveRecord[]).filter((record) => studentMap.has(record.student_id)));
       setAutomationRuns((automationRes.data || []) as AutomationRun[]);
-      setAdminTasks((tasksRes.data || []) as AdminTask[]);
+      // A refresh started before a quick add may not include the new task yet.
+      if (!tasksRes.error && taskRevisionAtFetch === taskRevision.current && today === getToday()) {
+        setAdminTasks((tasksRes.data || []) as AdminTask[]);
+      }
       const todayLeaveStudentIds = new Set(((leaveRecordsRes.data || []) as LeaveRecord[])
         .filter((record) => studentMap.has(record.student_id))
         .map((record) => record.student_id));
@@ -384,11 +398,12 @@ export default function DashboardTab() {
 
   const sortedAdminTasks = useMemo(
     () => [...adminTasks].sort((a, b) => {
-      if (a.status !== b.status) return a.status === "pending" ? -1 : 1;
+      if ((a.status === "pending") !== (b.status === "pending")) return a.status === "pending" ? -1 : 1;
       return a.task_time.localeCompare(b.task_time);
-    }).slice(0, 8),
+    }),
     [adminTasks]
   );
+  const visibleAdminTasks = showAllTasks ? sortedAdminTasks : sortedAdminTasks.slice(0, taskPreviewLimit);
 
   const latestRun = (jobName: string) => automationRuns.find((run) => run.job_name === jobName);
   const orderRun = latestRun("generate_orders");
@@ -478,6 +493,50 @@ export default function DashboardTab() {
     amber: "border-amber-100 bg-amber-50 text-amber-700",
     red: "border-red-100 bg-red-50 text-red-700",
     slate: "border-slate-200 bg-slate-50 text-slate-600",
+  };
+
+  const closeQuickTask = () => {
+    setQuickTaskOpen(false);
+    quickTaskButton.current?.focus();
+  };
+
+  const addQuickTask = async ({ date, time, title }: QuickAdminTaskDraft) => {
+    const { data: userData, error: userError } = await supabase.auth.getUser();
+    if (userError || !userData?.user) throw new Error("請重新登入，再新增待辦。");
+    const payload = {
+      task_date: date,
+      task_time: time,
+      title,
+      task_type: "other",
+      status: "pending",
+      notify_staff: false,
+      notification_group_ids: [],
+    };
+    const { data, error } = await supabase
+      .from("admin_tasks")
+      .insert({ ...payload, created_by: userData.user.id })
+      .select(adminTaskFields)
+      .single();
+    if (error) {
+      console.warn("快速新增行政待辦失敗:", error.message);
+      throw new Error("新增待辦失敗，內容已保留，請稍後再試。");
+    }
+
+    if (data.task_date === getToday()) {
+      taskRevision.current += 1;
+      setAdminTasks((current) => [...current.filter((task) => task.id !== data.id), data]);
+      setShowAllTasks(true);
+    }
+    setQuickTaskNotice(`已加入 ${date} ${time} · ${title}`);
+    closeQuickTask();
+
+    void logOperation({
+      action: "admin_task_create",
+      targetType: "admin_task",
+      targetId: data.id,
+      targetName: title,
+      metadata: { ...payload, source: "dashboard_quick_add" },
+    });
   };
 
   const completeAdminTask = async (task: AdminTask) => {
@@ -620,15 +679,34 @@ export default function DashboardTab() {
       </div>
 
       <section className="app-card p-5">
-        <div className="mb-4 flex items-center justify-between gap-4">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div>
             <p className="text-sm font-black uppercase tracking-wider text-orange-500">Front Desk Tasks</p>
             <h3 className="mt-1 text-xl font-black text-slate-950">今日行政待辦</h3>
           </div>
-          <span className="rounded-full bg-orange-50 px-3 py-1 text-xs font-black text-orange-700">
-            {adminTasks.filter((task) => task.status === "pending").length} 件待處理
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded-full bg-orange-50 px-3 py-1 text-xs font-black text-orange-700">
+              {adminTasks.filter((task) => task.status === "pending").length} 件待處理
+            </span>
+            <button
+              ref={quickTaskButton}
+              type="button"
+              aria-expanded={quickTaskOpen}
+              aria-controls={quickTaskOpen ? "quick-admin-task-form" : undefined}
+              onClick={() => {
+                if (quickTaskOpen) return document.querySelector<HTMLInputElement>("#quick-admin-task-form input")?.focus();
+                setQuickTaskNotice("");
+                setQuickTaskOpen(true);
+              }}
+              className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-orange-200 bg-orange-50 px-3 text-sm font-black text-orange-800 hover:bg-orange-100"
+            >
+              <Plus size={16} aria-hidden="true" />快速新增
+            </button>
+          </div>
         </div>
+
+        {quickTaskOpen && <QuickAdminTaskForm onSubmit={addQuickTask} onCancel={closeQuickTask} />}
+        {quickTaskNotice && <p role="status" className="mb-4 break-words text-sm font-bold text-emerald-700">{quickTaskNotice}</p>}
 
         {sortedAdminTasks.length === 0 ? (
           <div className="rounded-3xl border border-dashed border-slate-200 py-10 text-center text-sm font-bold text-slate-400">
@@ -636,7 +714,7 @@ export default function DashboardTab() {
           </div>
         ) : (
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-            {sortedAdminTasks.map((task) => (
+            {visibleAdminTasks.map((task) => (
               <div key={task.id} className={`rounded-2xl border p-4 ${task.status === "done" ? "border-slate-100 bg-slate-50 opacity-70" : "border-orange-100 bg-orange-50/70"}`}>
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex gap-3">
@@ -661,12 +739,12 @@ export default function DashboardTab() {
                     {task.status === "done" ? "已完成" : "待處理"}
                   </span>
                 </div>
-                <p className={`mt-3 font-black ${task.status === "done" ? "text-slate-400 line-through" : "text-slate-900"}`}>{task.title}</p>
+                <p className={`mt-3 break-words font-black ${task.status === "done" ? "text-slate-400 line-through" : "text-slate-900"}`}>{task.title}</p>
                 {task.student_name && <p className="mt-1 text-sm font-bold text-blue-700">{task.grade || "未分級"} · {task.student_name}</p>}
                 {task.note && <p className="mt-1 text-xs font-bold text-slate-500">{task.note}</p>}
                 {task.status !== "done" && (
                   <button
-                    onClick={() => downloadTaskCalendar({ ...task, task_date: getToday() }, 30)}
+                    onClick={() => downloadTaskCalendar(task, 30)}
                     className="mt-3 rounded-xl bg-white px-3 py-2 text-xs font-black text-blue-700 shadow-sm transition hover:bg-blue-600 hover:text-white"
                   >
                     加入行事曆
@@ -675,6 +753,11 @@ export default function DashboardTab() {
               </div>
             ))}
           </div>
+        )}
+        {sortedAdminTasks.length > taskPreviewLimit && (
+          <button type="button" onClick={() => setShowAllTasks((current) => !current)} aria-expanded={showAllTasks} className="mt-3 rounded-lg px-3 py-2 text-sm font-bold text-orange-800 hover:bg-orange-50">
+            {showAllTasks ? "收合待辦" : `顯示全部 ${sortedAdminTasks.length} 件待辦`}
+          </button>
         )}
       </section>
 
