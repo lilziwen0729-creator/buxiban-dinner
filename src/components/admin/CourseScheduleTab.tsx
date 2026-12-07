@@ -7,6 +7,8 @@ import { supabase } from "@/lib/supabase";
 import { fetchAllStudentCourses } from "@/lib/studentCourses";
 import { isCourseActive, isCourseSeriesActive, setCourseSeriesActive } from "@/lib/courseActivity";
 import { courseSeriesKey } from "@/lib/courseSeries";
+import { examStudyWeekday, isExamStudyDate, maxExamStudyDates, planExamStudyDates, planExamStudyRoster, sortExamStudyDates } from "@/lib/examStudySchedule";
+import ExamStudyDatesPicker from "@/components/admin/ExamStudyDatesPicker";
 import {
   courseCategoryOptions,
   getCourseAttendanceSection,
@@ -93,6 +95,11 @@ export default function CourseScheduleTab() {
   const [selectedStudentIds, setSelectedStudentIds] = useState<string[]>([]);
   const [formData, setFormData] = useState(emptyForm);
   const [selectedWeekdays, setSelectedWeekdays] = useState<number[]>([1]);
+  const [studyDates, setStudyDates] = useState<string[]>([]);
+  const [studyRosterBatchIds, setStudyRosterBatchIds] = useState<string[]>([]);
+  const [applyStudyBatch, setApplyStudyBatch] = useState(false);
+  const [studyNotice, setStudyNotice] = useState("");
+  const [savingStudyRoster, setSavingStudyRoster] = useState(false);
   const [editingCourseId, setEditingCourseId] = useState<string | null>(null);
   const [editingCourseIds, setEditingCourseIds] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -188,7 +195,8 @@ export default function CourseScheduleTab() {
 
     return [
       { key: "primary_tutoring", label: "國小全科安親", series: seriesList.filter((item) => getAttendanceSection(item.representative) !== "hidden" && resolveCourseCategory(item.representative) === "primary_tutoring") },
-      { key: "primary_exam_study", label: "國小段考留班", series: seriesList.filter((item) => getAttendanceSection(item.representative) !== "hidden" && isExamStudyCourse(item.representative)) },
+      { key: "primary_exam_study", label: "國小段考留班", series: seriesList.filter((item) => getAttendanceSection(item.representative) !== "hidden" && isExamStudyCourse(item.representative))
+        .sort((a, b) => (a.representative.start_date || "").localeCompare(b.representative.start_date || "")) },
       { key: "primary_math", label: "國小數學素養班", series: seriesList.filter((item) => getAttendanceSection(item.representative) !== "hidden" && resolveCourseCategory(item.representative) === "primary_math") },
       { key: "primary_english", label: "國小美語班", series: seriesList.filter((item) => getAttendanceSection(item.representative) !== "hidden" && resolveCourseCategory(item.representative) === "primary_english") },
       { key: "primary_talent", label: "國小才藝班", series: seriesList.filter((item) => getAttendanceSection(item.representative) !== "hidden" && resolveCourseCategory(item.representative) === "primary_talent") },
@@ -210,6 +218,10 @@ export default function CourseScheduleTab() {
   const visibleStudentIds = visibleStudents.map((student) => student.id);
   const allVisibleSelected = visibleStudentIds.length > 0 && visibleStudentIds.every((id) => selectedStudentIds.includes(id));
   const selectedStudyDate = selectedCourse && isExamStudyCourse(selectedCourse) ? selectedCourse.start_date : null;
+  const availableStudyBatch = selectedStudyDate && selectedStudyDate >= getToday() && studyRosterBatchIds.includes(selectedCourseId)
+    ? courses.filter((course) => isExamStudyCourse(course) && studyRosterBatchIds.includes(course.id) && (course.start_date || "") >= getToday()) : [];
+  const studyRosterTargetIds = applyStudyBatch && availableStudyBatch.length > 1
+    ? availableStudyBatch.map((course) => course.id) : [selectedCourseId];
   const tutoringCourses = selectedStudyDate ? courses.filter((course) => isCourseActive(course)
     && course.grade === selectedCourseGrade && resolveCourseCategory(course) === "primary_tutoring"
     && getAttendanceSection(course) !== "hidden" && (!course.start_date || course.start_date <= selectedStudyDate)) : [];
@@ -233,11 +245,13 @@ export default function CourseScheduleTab() {
   const resetForm = () => {
     setFormData(emptyForm);
     setSelectedWeekdays([emptyForm.day_of_week]);
+    setStudyDates([]);
     setEditingCourseId(null);
     setEditingCourseIds([]);
   };
 
   const editCourse = (course: Course) => {
+    setStudyNotice("");
     const series = courses
       .filter((item) => courseSeriesKey(item) === courseSeriesKey(course))
       .sort((a, b) => Number(a.day_of_week || 99) - Number(b.day_of_week || 99));
@@ -261,9 +275,11 @@ export default function CourseScheduleTab() {
   const saveCourse = async () => {
     if (!formData.name.trim()) return alert("請輸入課程名稱。");
     if (!examStudy && selectedWeekdays.length === 0) return alert("請至少選擇一個上課星期。");
-    if (examStudy && (!formData.start_date || !formData.start_time || !formData.end_time || formData.start_time >= formData.end_time)) {
-      return alert("請設定留班日期及正確的開始、結束時間。");
+    const examDates = examStudy ? (editingCourseId ? [formData.start_date] : sortExamStudyDates(studyDates)) : [];
+    if (examStudy && (!examDates.length || examDates.length > maxExamStudyDates || examDates.some((date) => !isExamStudyDate(date) || (!editingCourseId && date < getToday())))) {
+      return alert("請選擇有效的留班日期。新增日期不可早於今天。");
     }
+    if (examStudy && (!formData.start_time || !formData.end_time || formData.start_time >= formData.end_time)) return alert("請設定正確的留班開始及結束時間。");
     if (editingCourseId && Boolean(editingExamStudy) !== examStudy) return alert("請另建留班課程，以保留原課程紀錄。");
     if (saving || statusSaving) return;
 
@@ -280,20 +296,34 @@ export default function CourseScheduleTab() {
 
     try {
       if (examStudy) {
-        const payload = { ...basePayload, day_of_week: new Date(`${basePayload.start_date}T00:00:00Z`).getUTCDay() || 7 };
-        if (editingCourseId && courses.find((course) => course.id === editingCourseId)?.start_date !== payload.start_date) {
+        const existing = await supabase.from("courses").select("id,start_date,start_time")
+          .eq("course_category", "primary_exam_study").eq("name", basePayload.name).eq("grade", formData.grade).in("start_date", examDates);
+        if (existing.error) throw existing.error;
+        const { toCreate, duplicates } = planExamStudyDates(examDates, formData.start_time, existing.data || [], editingCourseId);
+        if (editingCourseId && duplicates.length) throw new Error("這個班級在同一日期和時間已有留班。");
+        const rows = toCreate.map((date) => ({ ...basePayload, start_date: date, day_of_week: examStudyWeekday(date) }));
+        if (!rows.length) throw new Error("選擇的日期都已有同班級、同時間的留班，請從課程清單編輯。");
+        if (editingCourseId && courses.find((course) => course.id === editingCourseId)?.start_date !== rows[0].start_date) {
           const { count, error } = await supabase.from("attendance_logs").select("id", { count: "exact", head: true }).eq("course_id", editingCourseId);
           if (error) throw error;
           if (count) throw new Error("這場留班已有點名或請假紀錄，不能變更日期。");
         }
         const query = editingCourseId
-          ? supabase.from("courses").update(payload).eq("id", editingCourseId)
-          : supabase.from("courses").insert(payload);
-        const { data, error } = await query.select("id").single();
+          ? supabase.from("courses").update(rows[0]).eq("id", editingCourseId)
+          : supabase.from("courses").insert(rows);
+        const { data, error } = await query.select("id,start_date");
         if (error) throw error;
-        await logOperation({ action: editingCourseId ? "course_update" : "course_create", targetType: "course", targetId: data.id, targetName: payload.name, metadata: payload });
+        if (!data?.length) throw new Error("尚未確認留班已儲存，請重新整理課程清單。");
+        const saved = [...data].sort((a, b) => String(a.start_date).localeCompare(String(b.start_date)));
+        if (!editingCourseId) {
+          setStudyRosterBatchIds(saved.map((course) => course.id));
+          setApplyStudyBatch(saved.length > 1);
+          setStudyNotice(`已新增 ${saved.length} 天留班${duplicates.length ? `，略過 ${duplicates.length} 天既有場次` : ""}。`);
+        } else setStudyNotice("留班已更新。");
+        await logOperation({ action: editingCourseId ? "course_update" : "course_create", targetType: "course", targetId: saved[0].id, targetName: basePayload.name,
+          metadata: { ...basePayload, dates: saved.map((course) => course.start_date), course_ids: saved.map((course) => course.id) } });
         resetForm();
-        await fetchData(data.id);
+        await fetchData(saved[0].id);
         return;
       } else if (editingCourseId) {
         const targetIds = editingCourseIds.length > 0 ? editingCourseIds : [editingCourseId];
@@ -486,8 +516,43 @@ export default function CourseScheduleTab() {
     );
   };
 
+  const saveExamStudyRoster = async () => {
+    if (!selectedStudyDate || savingStudyRoster) return;
+    const targetIds = studyRosterTargetIds;
+    const applyToMany = targetIds.length > 1;
+    const roster = new Set(selectedStudentIds);
+    if (applyToMany && !roster.size) return alert("請先勾選這批留班要參加的學生。");
+    setSavingStudyRoster(true);
+    try {
+      const { additions, removals } = planExamStudyRoster(targetIds, selectedStudentIds, studentCourses, getToday());
+      if (additions.length) {
+        const { error } = await supabase.from("student_courses").upsert(additions, { onConflict: "student_id,course_id", ignoreDuplicates: true });
+        if (error) throw error;
+      }
+      const studentsToRemove = Array.from(new Set(removals.map((item) => item.student_id)));
+      if (studentsToRemove.length) {
+        const { error } = await supabase.from("student_courses").delete().in("course_id", targetIds).in("student_id", studentsToRemove);
+        if (error) throw error;
+      }
+      await fetchData(selectedCourseId);
+      if (applyToMany) {
+        setStudyRosterBatchIds([]);
+        setApplyStudyBatch(false);
+      }
+      setStudyNotice(`已儲存 ${targetIds.length} 天的留班名單，共 ${roster.size} 位學生。`);
+      void logOperation({ action: "course_update", targetType: "course", targetId: selectedCourseId, targetName: selectedCourse?.name,
+        metadata: { assigned_students: roster.size, added: additions.length, removed: removals.length, synced_course_ids: targetIds } });
+    } catch (error) {
+      const message = error && typeof error === "object" && "message" in error ? String(error.message) : "請稍後再試";
+      alert(`儲存留班名單失敗：${message}`);
+    } finally {
+      setSavingStudyRoster(false);
+    }
+  };
+
   const saveCourseStudents = async () => {
     if (!selectedCourseId) return alert("請先選擇課程。");
+    if (selectedStudyDate) return saveExamStudyRoster();
 
     const targetCourseIds = selectedCourseIds.length > 0 ? selectedCourseIds : [selectedCourseId];
     const targetCourseIdSet = new Set(targetCourseIds);
@@ -581,14 +646,15 @@ export default function CourseScheduleTab() {
     const timeRange = course.start_time
       ? `${normalizeTime(course.start_time)}${course.end_time ? `-${normalizeTime(course.end_time)}` : ""}`
       : "未設定時間";
-    return `${course.name}｜${course.grade || "未分級"}｜${weekday}｜${timeRange}`;
+    return `${course.name}｜${course.grade || "未分級"}｜${isExamStudyCourse(course) ? course.start_date || "未排定" : weekday}｜${timeRange}`;
   };
 
   const exportRosterCsv = async () => {
     if (!selectedCourse) return alert("請先選擇課程。");
     if (studentsInSelectedCourse.length === 0) return alert("這堂課目前沒有學生。");
 
-    const header = ["序號", "年級", "學生姓名", "課程", "星期", "時間", "簽到", "備註"].map(csvCell).join(",");
+    const study = isExamStudyCourse(selectedCourse);
+    const header = ["序號", "年級", "學生姓名", "課程", study ? "留班日期" : "星期", "時間", "簽到", "備註"].map(csvCell).join(",");
     const weekday = (selectedCourseSeries.length > 0 ? selectedCourseSeries : [selectedCourse])
       .map((course) => weekdays.find((day) => day.value === course.day_of_week)?.label || `週${course.day_of_week}`)
       .join("、");
@@ -600,7 +666,7 @@ export default function CourseScheduleTab() {
       student.grade || "未分級",
       student.name,
       selectedCourse.name,
-      weekday,
+      study ? selectedCourse.start_date : weekday,
       timeRange,
       "",
       "",
@@ -609,7 +675,7 @@ export default function CourseScheduleTab() {
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
-    link.download = `${selectedCourse.name}_學生名冊.csv`;
+    link.download = `${selectedCourse.name}${study ? `_${selectedCourse.start_date}` : ""}_學生名冊.csv`;
     link.click();
     URL.revokeObjectURL(link.href);
 
@@ -731,7 +797,7 @@ export default function CourseScheduleTab() {
         <div className="grid gap-4 p-4 sm:p-6 xl:grid-cols-[1.15fr_0.85fr]">
           <label className="block space-y-2">
             <span className="text-xs font-black text-slate-400">課程名稱</span>
-            <input value={formData.name} onChange={(event) => setFormData({ ...formData, name: event.target.value })} className="app-input px-4 py-3 font-black" placeholder="例如：國二英文班（週三）" />
+            <input value={formData.name} onChange={(event) => setFormData({ ...formData, name: event.target.value })} className="app-input px-4 py-3 font-black" placeholder={examStudy ? "例如：小四段考留班" : "例如：國二英文班（週三）"} />
           </label>
 
           <div className="grid gap-3 sm:grid-cols-2">
@@ -798,11 +864,15 @@ export default function CourseScheduleTab() {
             </div>}
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-3">
-            <label className="space-y-2">
+          {examStudy && !editingCourseId && <div className="xl:col-span-2">
+            <ExamStudyDatesPicker today={getToday()} dates={studyDates} onChange={setStudyDates} disabled={saving} />
+          </div>}
+
+          <div className={`grid gap-3 ${examStudy && !editingCourseId ? "sm:grid-cols-2" : "sm:grid-cols-3"}`}>
+            {(!examStudy || editingCourseId) && <label className="space-y-2">
               <span className="text-xs font-black text-slate-400">{examStudy ? "留班日期" : "課程起始日"}</span>
               <input type="date" value={formData.start_date} onChange={(event) => setFormData({ ...formData, start_date: event.target.value })} className="app-input px-4 py-3 font-black" />
-            </label>
+            </label>}
             <label className="space-y-2">
               <span className="text-xs font-black text-slate-400">開始時間</span>
               <input type="time" value={formData.start_time} onChange={(event) => setFormData({ ...formData, start_time: event.target.value })} className="app-input px-4 py-3 font-black" />
@@ -814,8 +884,8 @@ export default function CourseScheduleTab() {
           </div>
 
           <div className="flex gap-2 xl:self-end">
-            <button onClick={saveCourse} disabled={saving || !!statusSaving} className="app-button flex-1 bg-amber-500 px-5 text-white shadow-lg shadow-amber-100 hover:bg-amber-600">
-              {saving ? "儲存中..." : examStudy ? (editingCourseId ? "儲存留班" : "新增留班") : editingCourseId ? `儲存修改 (${selectedWeekdays.length})` : `新增課程 (${selectedWeekdays.length})`}
+            <button onClick={saveCourse} disabled={saving || !!statusSaving || (examStudy && !editingCourseId && !studyDates.length)} className="app-button flex-1 bg-amber-500 px-5 text-white shadow-lg shadow-amber-100 hover:bg-amber-600">
+              {saving ? "儲存中..." : examStudy ? (editingCourseId ? "儲存留班" : `新增留班（${studyDates.length} 天）`) : editingCourseId ? `儲存修改 (${selectedWeekdays.length})` : `新增課程 (${selectedWeekdays.length})`}
             </button>
             {editingCourseId && (
               <button onClick={resetForm} className="app-button app-button-secondary px-5">
@@ -825,6 +895,11 @@ export default function CourseScheduleTab() {
           </div>
         </div>
       </section>
+
+      {studyNotice && <div role="status" className="flex flex-wrap items-center gap-3 rounded-lg border border-emerald-100 bg-emerald-50 px-4 py-3 text-sm font-bold text-emerald-800">
+        <span>{studyNotice}</span>
+        {availableStudyBatch.length > 0 && <a href="#course-roster" className="underline underline-offset-2">設定參加名單</a>}
+      </div>}
 
       <section className="grid gap-6 xl:grid-cols-[0.95fr_1.05fr]">
         <div className="space-y-5">
@@ -956,12 +1031,12 @@ export default function CourseScheduleTab() {
         </div>
         </div>
 
-        <div className="app-card overflow-hidden">
+        <div id="course-roster" className="app-card scroll-mt-32 overflow-hidden">
           <div className="border-b border-slate-100 bg-slate-50/70 p-5">
             <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
               <div>
                 <h3 className="text-xl font-black text-slate-950">綁定學生</h3>
-                <p className="mt-1 text-sm font-bold text-slate-500">{selectedCourse?.name || "請先選擇課程"}</p>
+                <p className="mt-1 text-sm font-bold text-slate-500">{selectedCourse?.name || "請先選擇課程"}{selectedStudyDate && ` · ${selectedStudyDate}`}</p>
                 {selectedCourse && !isCourseSeriesActive(selectedCourseSeries) && <p className="mt-1 text-xs font-bold text-slate-500">已停用</p>}
               </div>
               <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
@@ -971,12 +1046,16 @@ export default function CourseScheduleTab() {
                 <button onClick={printRoster} disabled={!selectedCourseId || studentsInSelectedCourse.length === 0} className="app-button bg-slate-950 text-white hover:bg-slate-800">
                   列印名冊
                 </button>
-                <button onClick={saveCourseStudents} disabled={!selectedCourseId} className="app-button app-button-primary col-span-2 sm:col-span-1">
-                  儲存名單 ({selectedStudentIds.length})
+                <button onClick={saveCourseStudents} disabled={!selectedCourseId || savingStudyRoster || loading} className="app-button app-button-primary col-span-2 sm:col-span-1">
+                  {savingStudyRoster ? "儲存中…" : studyRosterTargetIds.length > 1 ? `儲存 ${studyRosterTargetIds.length} 天名單 (${selectedStudentIds.length})` : `儲存名單 (${selectedStudentIds.length})`}
                 </button>
               </div>
             </div>
-            {selectedStudyDate && <button type="button" disabled={!studyRosterToAdd.some((id) => !selectedStudentIds.includes(id))}
+            {availableStudyBatch.length > 1 && <label className="mt-3 flex items-center gap-2 rounded-lg border border-violet-100 bg-violet-50 px-3 py-2 text-sm font-bold text-violet-800">
+              <input type="checkbox" checked={applyStudyBatch} onChange={(event) => setApplyStudyBatch(event.target.checked)} disabled={savingStudyRoster} className="h-4 w-4 shrink-0 accent-violet-700" />
+              套用到這批 {availableStudyBatch.length} 天留班
+            </label>}
+            {selectedStudyDate && <button type="button" disabled={savingStudyRoster || !studyRosterToAdd.some((id) => !selectedStudentIds.includes(id))}
               onClick={() => setSelectedStudentIds((current) => [...new Set([...current, ...studyRosterToAdd])])}
               className="app-button mt-3 bg-violet-50 px-3 text-violet-700 hover:bg-violet-100">
               帶入{selectedCourseGrade}全科安親名單 ({studyRosterToAdd.length})
