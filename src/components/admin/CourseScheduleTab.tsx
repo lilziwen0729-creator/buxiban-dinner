@@ -6,7 +6,7 @@ import { getToday } from "@/lib/date";
 import { supabase } from "@/lib/supabase";
 import { fetchAllStudentCourses } from "@/lib/studentCourses";
 import { isCourseActive, isCourseSeriesActive, setCourseSeriesActive } from "@/lib/courseActivity";
-import { courseSeriesKey } from "@/lib/courseSeries";
+import { courseScheduleListKey, courseSeriesKey } from "@/lib/courseSeries";
 import { examStudyWeekday, isExamStudyDate, maxExamStudyDates, planExamStudyDates, planExamStudyRoster, sortExamStudyDates } from "@/lib/examStudySchedule";
 import ExamStudyDatesPicker from "@/components/admin/ExamStudyDatesPicker";
 import {
@@ -51,6 +51,16 @@ type CourseSeries = {
   key: string;
   representative: Course;
   courses: Course[];
+};
+
+type CourseStatusFilter = "active" | "inactive" | "all";
+
+const filterCourseSeries = (series: CourseSeries, status: CourseStatusFilter): CourseSeries | null => {
+  if (status === "all") return series;
+  const active = status === "active";
+  if (!isExamStudyCourse(series.representative)) return isCourseSeriesActive(series.courses) === active ? series : null;
+  const courses = series.courses.filter((course) => isCourseActive(course) === active);
+  return courses.length ? { ...series, representative: courses[0], courses } : null;
 };
 
 const weekdays = [
@@ -105,7 +115,7 @@ export default function CourseScheduleTab() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [statusSaving, setStatusSaving] = useState<string | null>(null);
-  const [statusFilter, setStatusFilter] = useState<"active" | "inactive" | "all">("active");
+  const [statusFilter, setStatusFilter] = useState<CourseStatusFilter>("active");
   const [studentGradeFilter, setStudentGradeFilter] = useState("all");
   const [studentKeyword, setStudentKeyword] = useState("");
 
@@ -172,26 +182,29 @@ export default function CourseScheduleTab() {
     });
     const seriesMap = new Map<string, CourseSeries>();
     sortedCourses.forEach((course) => {
-      const key = courseSeriesKey(course);
+      const key = courseScheduleListKey(course);
       const current = seriesMap.get(key);
       if (current) {
         current.courses.push(course);
-        current.courses.sort((a, b) => Number(a.day_of_week || 99) - Number(b.day_of_week || 99));
       } else {
         seriesMap.set(key, { key, representative: course, courses: [course] });
       }
     });
-    return Array.from(seriesMap.values());
+    return Array.from(seriesMap.values()).map((series) => {
+      if (!isExamStudyCourse(series.representative)) return series;
+      series.courses.sort((a, b) => (a.start_date || "").localeCompare(b.start_date || ""));
+      return { ...series, representative: series.courses[0] };
+    });
   }, [courses]);
 
   const courseStats = useMemo(() => {
-    const active = courseSeries.filter((series) => isCourseSeriesActive(series.courses)).length;
-    return { total: courseSeries.length, active, inactive: courseSeries.length - active };
+    const active = courseSeries.filter((series) => filterCourseSeries(series, "active")).length;
+    const inactive = courseSeries.filter((series) => filterCourseSeries(series, "inactive")).length;
+    return { total: courseSeries.length, active, inactive };
   }, [courseSeries]);
 
   const groupedCourses = useMemo(() => {
-    const seriesList = courseSeries.filter((series) => statusFilter === "all"
-      || isCourseSeriesActive(series.courses) === (statusFilter === "active"));
+    const seriesList = courseSeries.map((series) => filterCourseSeries(series, statusFilter)).filter((series) => series !== null);
 
     return [
       { key: "primary_tutoring", label: "國小全科安親", series: seriesList.filter((item) => getAttendanceSection(item.representative) !== "hidden" && resolveCourseCategory(item.representative) === "primary_tutoring") },
@@ -462,7 +475,8 @@ export default function CourseScheduleTab() {
     const weekdayText = series.courses
       .map((item) => weekdays.find((day) => day.value === item.day_of_week)?.label || `週${item.day_of_week}`)
       .join("、");
-    if (!confirm(`確定刪除「${course.name}」？\n包含：${weekdayText}\n學生綁定也會一併移除。`)) return;
+    const scope = isExamStudyCourse(course) ? `只刪除 ${course.start_date} 這場留班。` : `包含：${weekdayText}`;
+    if (!confirm(`確定刪除「${course.name}」？\n${scope}\n學生綁定也會一併移除。`)) return;
     const { error } = await supabase.from("courses").delete().in("id", series.courses.map((item) => item.id));
     if (error) return alert("刪除課程失敗：" + error.message);
 
@@ -471,7 +485,7 @@ export default function CourseScheduleTab() {
       targetType: "course",
       targetId: course.id,
       targetName: course.name,
-      metadata: { deleted_course_ids: series.courses.map((item) => item.id), weekdays: weekdayText },
+      metadata: { deleted_course_ids: series.courses.map((item) => item.id), weekdays: weekdayText, ...(isExamStudyCourse(course) ? { date: course.start_date } : {}) },
     });
     if (series.courses.some((item) => item.id === selectedCourseId)) setSelectedCourseId("");
     fetchData();
@@ -481,9 +495,11 @@ export default function CourseScheduleTab() {
     if (saving || statusSaving) return;
     const isActive = !isCourseSeriesActive(series.courses);
     const actionLabel = isActive ? "重新啟用" : "停用";
-    if (!confirm(`${actionLabel}「${series.representative.name}」？\n${isActive
+    const course = series.representative;
+    const scope = isExamStudyCourse(course) ? `只調整 ${course.start_date} 這場留班，其他日期不變。` : isActive
       ? "所有上課日會恢復原本的點名顯示設定。"
-      : "所有上課日都會停止出現在每日點名，學生名單與歷史紀錄會保留。"}`)) return;
+      : "所有上課日都會停止出現在每日點名，學生名單與歷史紀錄會保留。";
+    if (!confirm(`${actionLabel}「${course.name}」？\n${scope}`)) return;
 
     setStatusSaving(series.key);
     try {
@@ -954,14 +970,21 @@ export default function CourseScheduleTab() {
                     <span className="rounded-full bg-white px-3 py-1 text-xs font-black text-slate-500">{group.series.length} 門</span>
                   </div>
                   {group.series.map((series) => {
-                    const course = series.representative;
+                    const study = isExamStudyCourse(series.representative);
+                    const course = study
+                      ? series.courses.find((item) => item.id === selectedCourseId)
+                        || series.courses.find((item) => (item.start_date || "") >= getToday())
+                        || series.courses[series.courses.length - 1]
+                      : series.representative;
+                    const actionSeries = study ? { ...series, representative: course, courses: [course] } : series;
                     const weekday = series.courses
                       .map((item) => weekdays.find((day) => day.value === item.day_of_week)?.label || `週${item.day_of_week}`)
                       .join("、");
-                    const seriesCourseIds = new Set(series.courses.map((item) => item.id));
+                    const seriesCourseIds = new Set(actionSeries.courses.map((item) => item.id));
                     const count = new Set(studentCourses.filter((item) => seriesCourseIds.has(item.course_id)).map((item) => item.student_id)).size;
-                    const isSelected = selectedCourseKey === series.key;
-                    const isActive = isCourseSeriesActive(series.courses);
+                    const isSelected = study ? course.id === selectedCourseId : selectedCourseKey === series.key;
+                    const isActive = isCourseSeriesActive(actionSeries.courses);
+                    const actionScope = study ? `${course.name} ${course.start_date || "未排定"}` : course.name;
                     return (
                       <div
                         key={series.key}
@@ -982,13 +1005,13 @@ export default function CourseScheduleTab() {
                           >
                             <p className={`break-words text-lg font-black ${isActive ? "text-slate-950" : "text-slate-500"}`}>{course.name}</p>
                             <p className="mt-1 text-sm font-bold text-slate-500">
-                              {course.grade || "未分級"} · {isExamStudyCourse(course) ? course.start_date : weekday}
+                              {course.grade || "未分級"} · {study ? `${series.courses.length} 場` : weekday}
                               {course.start_time && ` · ${normalizeTime(course.start_time)}${course.end_time ? `-${normalizeTime(course.end_time)}` : ""}`}
                             </p>
                             <div className="mt-2 flex flex-wrap gap-2">
                               {!isActive && <span className="rounded-md bg-slate-200 px-2 py-1 text-xs font-black text-slate-600">已停用</span>}
                               <span className="rounded-full bg-blue-50 px-2 py-1 text-xs font-black text-blue-600">{count} 位學生</span>
-                              {series.courses.length > 1 && <span className="rounded-full bg-amber-50 px-2 py-1 text-xs font-black text-amber-700">共用名單</span>}
+                              {!study && series.courses.length > 1 && <span className="rounded-full bg-amber-50 px-2 py-1 text-xs font-black text-amber-700">共用名單</span>}
                               <span className={`rounded-full px-2 py-1 text-xs font-black ${
                                 getAttendanceSection(course) === "hidden" ? "bg-slate-100 text-slate-500"
                                   : resolveCourseCategory(course) === "primary_math" ? "bg-sky-50 text-sky-700"
@@ -1002,15 +1025,15 @@ export default function CourseScheduleTab() {
                             </div>
                           </button>
                           <div className="flex shrink-0 flex-wrap items-center gap-2 md:justify-end">
-                            <button type="button" onClick={() => editCourse(course)} disabled={saving || !!statusSaving} className="app-button app-button-secondary min-h-11 px-3 py-2 text-xs">編輯</button>
+                            <button type="button" aria-label={`編輯${actionScope}`} onClick={() => editCourse(course)} disabled={saving || !!statusSaving} className="app-button app-button-secondary min-h-11 px-3 py-2 text-xs">編輯</button>
                             <button
                               type="button"
                               role="switch"
                               aria-checked={isActive}
-                              aria-label={`${course.name}：${isActive ? "停用課程" : "重新啟用課程"}`}
+                              aria-label={`${actionScope}：${isActive ? "停用課程" : "重新啟用課程"}`}
                               title={isActive ? "停用課程" : "重新啟用課程"}
                               disabled={saving || !!statusSaving}
-                              onClick={() => toggleCourseActive(series)}
+                              onClick={() => toggleCourseActive(actionSeries)}
                               className="inline-flex min-h-11 items-center gap-2 rounded-lg px-2 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-50"
                             >
                               <span aria-hidden="true" className={`flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition ${isActive ? "bg-emerald-600" : "bg-slate-300"}`}>
@@ -1018,9 +1041,25 @@ export default function CourseScheduleTab() {
                               </span>
                               {statusSaving === series.key ? "儲存中" : isActive ? "啟用中" : "已停用"}
                             </button>
-                            <button type="button" onClick={() => deleteCourseSeries(series)} disabled={saving || !!statusSaving} className="app-button app-button-danger min-h-11 px-3 py-2 text-xs">刪除</button>
+                            <button type="button" aria-label={`刪除${actionScope}`} onClick={() => deleteCourseSeries(actionSeries)} disabled={saving || !!statusSaving} className="app-button app-button-danger min-h-11 px-3 py-2 text-xs">刪除</button>
                           </div>
                         </div>
+                        {study && <div role="group" aria-label={`${course.name}的留班日期`} className="mt-3 flex max-h-28 flex-wrap items-start gap-1.5 overflow-y-auto border-t border-slate-200/70 pt-3">
+                          {series.courses.map((session) => (
+                            <button
+                              key={session.id}
+                              type="button"
+                              aria-pressed={session.id === course.id}
+                              disabled={saving || !!statusSaving || savingStudyRoster}
+                              onClick={() => setSelectedCourseId(session.id)}
+                              className={`min-h-9 rounded-md border px-2.5 text-xs font-bold ${session.id === course.id
+                                ? "border-violet-300 bg-violet-100 text-violet-900"
+                                : "border-slate-200 bg-white text-slate-600 hover:bg-violet-50"}`}
+                            >
+                              {session.start_date || "未排定"}{statusFilter === "all" && !isCourseActive(session) && " · 停用"}
+                            </button>
+                          ))}
+                        </div>}
                       </div>
                     );
                   })}

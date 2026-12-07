@@ -17,7 +17,7 @@ function load(name) {
   return exports;
 }
 const { availableContactCourses, pickContactCourse, groupContactCourses, entryWeekday, recordContents, matchesContactSearch } = load("contactBook");
-const { courseSeriesKey } = load("courseSeries");
+const { courseScheduleListKey, courseSeriesKey } = load("courseSeries");
 const base = { name: "數學班(四年級)", grade: "小四", start_time: "17:30:00", end_time: "19:00:00", course_category: "primary_math" };
 const courses = [
   { ...base, id: "summer", name: "暑期小四班", day_of_week: 1, is_active: false },
@@ -26,6 +26,17 @@ const courses = [
   { ...base, id: "future", name: "未開課", day_of_week: 4, start_date: "2026-11-01" },
   { ...base, id: "sun", name: "週日班", day_of_week: 7 },
 ];
+
+test("the schedule list combines matching study dates without combining their roster keys", () => {
+  const first = { ...base, name: "小二段考留班", grade: "小二", course_category: "primary_exam_study", start_date: "2026-12-11" };
+  const second = { ...first, start_date: "2026-12-18", attendance_section: "primary" };
+  assert.equal(courseScheduleListKey(first), courseScheduleListKey(second));
+  assert.notEqual(courseSeriesKey(first), courseSeriesKey({ ...second, attendance_section: first.attendance_section }));
+  assert.notEqual(courseScheduleListKey(first), courseScheduleListKey({ ...second, start_time: "18:00:00" }));
+  assert.notEqual(courseScheduleListKey(first), courseScheduleListKey({ ...second, grade: "小三" }));
+  assert.notEqual(courseScheduleListKey(first), courseScheduleListKey({ ...second, attendance_section: "hidden" }));
+  assert.equal(courseScheduleListKey(base), courseSeriesKey(base));
+});
 
 test("calendar weekday handles Sunday and rejects invalid dates", () => {
   assert.equal(entryWeekday("2026-10-10"), 6);
