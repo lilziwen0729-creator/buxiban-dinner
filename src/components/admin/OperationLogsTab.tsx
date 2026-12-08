@@ -18,6 +18,7 @@ const actionLabels: Record<string, string> = {
   student_topup: "學生儲值",
   student_adjust_balance: "手動調帳",
   transaction_edit: "修改存摺明細",
+  legacy_meal_import: "匯入舊系統明細",
   student_create: "新增學生",
   student_update: "編輯學生",
   leave_create: "登記請假",
@@ -50,7 +51,7 @@ const actionLabels: Record<string, string> = {
 
 const actionGroups = [
   { id: "all", label: "全部", description: "所有操作", actions: [] },
-  { id: "student", label: "學生資料", description: "新增、編輯、升降級、儲值、調帳", actions: ["student_topup", "student_adjust_balance", "transaction_edit", "student_create", "student_update", "annual_grade_promotion", "grade_promote_selected", "grade_demote_selected"] },
+  { id: "student", label: "學生資料", description: "新增、編輯、升降級、儲值、調帳", actions: ["student_topup", "student_adjust_balance", "transaction_edit", "legacy_meal_import", "student_create", "student_update", "annual_grade_promotion", "grade_promote_selected", "grade_demote_selected"] },
   { id: "meal", label: "訂餐餐費", description: "訂餐、領餐、結算", actions: ["orders_generate", "meal_order_dates_update", "order_cancel", "order_mark_received", "orders_settle", "order_charge_retry", "order_item_change"] },
   { id: "attendance", label: "出缺席", description: "請假與到離班相關", actions: ["leave_create", "attendance_undo_departure"] },
   { id: "admin", label: "行政待辦", description: "櫃台提醒事項", actions: ["admin_task_create", "admin_task_update", "admin_task_complete", "admin_task_delete"] },

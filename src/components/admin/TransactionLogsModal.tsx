@@ -3,9 +3,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import { editTransaction, validateTransactionEdit, type TransactionEntry } from "@/lib/transactionEditing";
+import LegacyLedgerImport from "./LegacyLedgerImport";
 import {
   exportTransactionsExcel, exportTransactionsPdf, fetchAllTransactionEntries,
-  getTransactionPeriodBounds, transactionPeriods, type TransactionPeriod,
+  getTransactionPeriodBounds, transactionPeriods, type TransactionPeriod, type LedgerSource,
 } from "@/lib/transactionExport";
 
 type Props = {
@@ -26,6 +27,9 @@ export default function TransactionLogsModal({ student, onClose, onRefresh }: Pr
   const request = useRef(0);
   const submitting = useRef(false);
   const [logs, setLogs] = useState<TransactionEntry[]>([]);
+  const [source, setSource] = useState<LedgerSource>("current");
+  const [importOpen, setImportOpen] = useState(false);
+  const [revision, setRevision] = useState(0);
   const [period, setPeriod] = useState<TransactionPeriod>("this_year");
   const [page, setPage] = useState(0);
   const [hasMore, setHasMore] = useState(false);
@@ -45,7 +49,7 @@ export default function TransactionLogsModal({ student, onClose, onRefresh }: Pr
     setLoading(true);
     setLoadError("");
     try {
-      let query = supabase.from("transactions").select("*", { count: "exact" }).eq("student_id", student.id);
+      let query = supabase.from(source === "legacy" ? "legacy_meal_transactions" : "transactions").select("*", { count: "exact" }).eq("student_id", student.id);
       const { from: periodFrom, to: periodTo } = getTransactionPeriodBounds(period);
       if (periodFrom) query = query.gte("created_at", periodFrom);
       if (periodTo) query = query.lt("created_at", periodTo);
@@ -54,7 +58,10 @@ export default function TransactionLogsModal({ student, onClose, onRefresh }: Pr
         query.order("created_at", { ascending: false }).order("id", { ascending: false }).range(from, from + PAGE_SIZE - 1),
         supabase.from("students").select("balance").eq("id", student.id).single(),
       ]);
-      if (entries.error) throw entries.error;
+      if (entries.error) {
+        if (source === "legacy" && ["PGRST205", "42P01"].includes(entries.error.code)) throw new Error("舊明細尚未完成資料庫設定。");
+        throw entries.error;
+      }
       if (wallet.error) throw wallet.error;
       if (currentRequest !== request.current) return;
       const rows = (entries.data || []) as TransactionEntry[];
@@ -67,16 +74,16 @@ export default function TransactionLogsModal({ student, onClose, onRefresh }: Pr
     } finally {
       if (currentRequest === request.current) setLoading(false);
     }
-  }, [period, student.id]);
+  }, [period, source, student.id]);
 
   useEffect(() => {
     dialog.current?.showModal();
     const timer = window.setTimeout(() => void fetchLogs(), 0);
     return () => { window.clearTimeout(timer); request.current += 1; };
-  }, [fetchLogs]);
+  }, [fetchLogs, revision]);
 
   const close = () => {
-    if (submitting.current || exporting) return;
+    if (submitting.current || exporting || importOpen) return;
     if (editing && !window.confirm("尚未儲存修改，確定關閉明細？")) return;
     onClose();
   };
@@ -86,13 +93,13 @@ export default function TransactionLogsModal({ student, onClose, onRefresh }: Pr
     setExporting(format);
     setExportError("");
     try {
-      const entries = await fetchAllTransactionEntries(student.id, period);
+      const entries = await fetchAllTransactionEntries(student.id, period, source);
       const { data, error } = await supabase.from("students").select("balance").eq("id", student.id).single();
       if (error) throw error;
       const currentBalance = Number(data.balance || 0);
       setBalance(currentBalance);
-      if (format === "excel") await exportTransactionsExcel(student.name, period, currentBalance, entries);
-      else await exportTransactionsPdf(student.name, period, currentBalance, entries);
+      if (format === "excel") await exportTransactionsExcel(student.name, period, currentBalance, entries, source);
+      else await exportTransactionsPdf(student.name, period, currentBalance, entries, source);
     } catch (error) {
       setExportError("匯出失敗：" + messageOf(error));
     } finally {
@@ -136,8 +143,16 @@ export default function TransactionLogsModal({ student, onClose, onRefresh }: Pr
 
   return (
     <dialog ref={dialog} aria-labelledby="transaction-title" onCancel={(event) => { event.preventDefault(); close(); }}
-      className="m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-2xl overflow-hidden rounded-3xl border-0 bg-white p-0 text-slate-900 shadow-2xl backdrop:bg-black/60">
+      className={`m-auto max-h-[90dvh] w-[calc(100%-2rem)] ${importOpen ? "max-w-5xl" : "max-w-2xl"} overflow-hidden rounded-3xl border-0 bg-white p-0 text-slate-900 shadow-2xl backdrop:bg-black/60`}>
       <div className="flex max-h-[90dvh] flex-col">
+        {importOpen ? <LegacyLedgerImport student={student} onCancel={() => setImportOpen(false)} onImported={({ imported, duplicates }) => {
+          setLogs([]);
+          setSource("legacy");
+          setPeriod("all");
+          setImportOpen(false);
+          setRevision((current) => current + 1);
+          setNotice(`已匯入 ${imported} 筆舊明細${duplicates ? `，略過 ${duplicates} 筆重複資料` : ""}。目前餘額不變。`);
+        }} /> : <>
         <header className="shrink-0 border-b border-slate-100 px-5 pb-4 pt-6 sm:px-8">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
@@ -146,14 +161,24 @@ export default function TransactionLogsModal({ student, onClose, onRefresh }: Pr
             </div>
             <button type="button" disabled={saving || exporting !== null} onClick={close} className="min-h-11 shrink-0 rounded-lg px-3 text-sm font-bold text-slate-500 hover:bg-slate-100 disabled:opacity-40">關閉</button>
           </div>
-          <div role="group" aria-label="明細日期範圍" className="mt-5 grid grid-cols-4 gap-1 rounded-lg bg-slate-50 p-1">
+          <div role="group" aria-label="明細來源" className="mt-4 flex flex-wrap gap-1 border-b border-slate-100">
+            {([["current", "目前帳務"], ["legacy", "舊系統明細"]] as const).map(([value, label]) => <button type="button" key={value} aria-pressed={source === value}
+              disabled={saving || editing !== null || exporting !== null}
+              onClick={() => { if (value !== source) { request.current += 1; setLoading(true); setHasMore(false); setLogs([]); setSource(value); setPeriod(value === "legacy" ? "all" : "this_year"); setNotice(""); setExportError(""); } }}
+              className={`min-h-10 border-b-2 px-3 text-sm font-bold disabled:opacity-50 ${source === value ? "border-blue-600 text-blue-700" : "border-transparent text-slate-500 hover:text-slate-800"}`}>
+              {label}
+            </button>)}
+          </div>
+          <div role="group" aria-label="明細日期範圍" className="mt-3 grid grid-cols-4 gap-1 rounded-lg bg-slate-50 p-1">
             {transactionPeriods.map(([value, label]) => (
               <button type="button" key={value} aria-pressed={period === value} disabled={saving || editing !== null || exporting !== null}
-                onClick={() => { setLogs([]); setPeriod(value); setNotice(""); setExportError(""); }}
+                onClick={() => { if (value !== period) { request.current += 1; setLoading(true); setHasMore(false); setLogs([]); setPeriod(value); setNotice(""); setExportError(""); } }}
                 className={"min-h-10 rounded-lg px-2 py-2 text-sm font-bold disabled:opacity-50 " + (period === value ? "bg-white text-blue-600 shadow-sm" : "text-slate-500 hover:bg-slate-100")}>{label}</button>
             ))}
           </div>
           <div className="mt-3 flex flex-wrap justify-end gap-2">
+            <button type="button" disabled={saving || editing !== null || exporting !== null} onClick={() => { setImportOpen(true); setExportError(""); }}
+              className="min-h-10 rounded-lg bg-slate-100 px-4 py-2 text-sm font-bold text-slate-700 hover:bg-slate-200 disabled:opacity-50">匯入舊明細</button>
             <button type="button" disabled={loading || saving || editing !== null || exporting !== null} onClick={() => void exportFile("excel")}
               className="min-h-10 rounded-lg bg-emerald-50 px-4 py-2 text-sm font-bold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50">{exporting === "excel" ? "匯出中..." : "匯出 Excel"}</button>
             <button type="button" disabled={loading || saving || editing !== null || exporting !== null} onClick={() => void exportFile("pdf")}
@@ -174,17 +199,17 @@ export default function TransactionLogsModal({ student, onClose, onRefresh }: Pr
                 {entries.map((entry) => (
                   <article key={entry.id} className="py-4">
                     <div className="flex items-start gap-3">
-                      <span aria-hidden="true" className={"flex h-10 w-10 shrink-0 items-center justify-center rounded-lg font-black " + (entry.amount > 0 ? "bg-emerald-50 text-emerald-600" : "bg-rose-50 text-rose-500")}>{badges[entry.type] || "調"}</span>
+                      <span aria-hidden="true" className={"flex h-10 w-10 shrink-0 items-center justify-center rounded-lg font-black " + (entry.amount > 0 ? "bg-emerald-50 text-emerald-600" : "bg-rose-50 text-rose-500")}>{source === "legacy" ? "舊" : badges[entry.type] || "調"}</span>
                       <div className="min-w-0 flex-1">
                         <p className="whitespace-pre-wrap break-words font-bold text-slate-700">{entry.description || "未填寫明細"}</p>
                         <p className="mt-1 text-xs text-slate-500">{formatTimestamp(entry.created_at)}</p>
                       </div>
                       <div className="shrink-0 text-right">
                         <p className={"text-lg font-black " + (entry.amount > 0 ? "text-emerald-600" : "text-rose-500")}>{signed(entry.amount)}</p>
-                        <p className="mt-1 text-xs text-slate-500">餘額：{entry.balance_after === null ? "未記錄" : "$" + entry.balance_after}</p>
-                        <button type="button" disabled={saving || loading || editing !== null} aria-label={"編輯明細：" + entry.description}
+                        <p className="mt-1 text-xs text-slate-500">{source === "legacy" ? "舊餘額" : "餘額"}：{entry.balance_after === null ? "未記錄" : "$" + entry.balance_after}</p>
+                        {source === "current" && <button type="button" disabled={saving || loading || editing !== null} aria-label={"編輯明細：" + entry.description}
                           onClick={() => { setEditing(entry); setDraft({ amount: String(entry.amount), description: entry.description || "" }); setSaveError(""); setNotice(""); }}
-                          className="mt-2 min-h-10 rounded-lg bg-blue-50 px-3 py-2 text-sm font-bold text-blue-600 hover:bg-blue-100 disabled:opacity-40">編輯</button>
+                          className="mt-2 min-h-10 rounded-lg bg-blue-50 px-3 py-2 text-sm font-bold text-blue-600 hover:bg-blue-100 disabled:opacity-40">編輯</button>}
                       </div>
                     </div>
                     {editing?.id === entry.id && (
@@ -223,6 +248,7 @@ export default function TransactionLogsModal({ student, onClose, onRefresh }: Pr
           {!loading && !loadError && logs.length === 0 && <p className="py-12 text-center text-sm text-slate-400">此期間沒有明細紀錄</p>}
           {hasMore && <button type="button" disabled={loading || saving || editing !== null} onClick={() => void fetchLogs(page + 1)} className="min-h-11 w-full rounded-lg bg-blue-50 px-4 py-3 text-sm font-bold text-blue-600 disabled:opacity-50">查看更早的紀錄</button>}
         </div>
+        </>}
       </div>
     </dialog>
   );
